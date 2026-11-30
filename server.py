@@ -19,6 +19,7 @@ engine=create_engine(os.environ['DATABASE_URL'].replace('postgres://','postgresq
 NO_EXPIRY_LABEL='不限期（未購新方案）'
 ALL_CAMPUSES=['仁德學院','南英學院']
 ALL_AUDIENCES=['admin','student','all']
+SESSION_TYPES=['常態課程','友誼賽']
 
 def clean_text(raw)->str:
  if raw is None:return ''
@@ -99,6 +100,12 @@ class Audit(Base):
  __tablename__='audit';id=Column(String,primary_key=True,default=uid);actor=Column(String);action=Column(String);student_id=Column(String);detail=Column(String);time=Column(DateTime(timezone=True),default=now)
 class SessionToken(Base):
  __tablename__='sessions';token_hash=Column(String,primary_key=True);user_id=Column(String,ForeignKey('users.id'));expires=Column(DateTime(timezone=True))
+class SystemSetting(Base):
+ __tablename__='system_settings';key=Column(String,primary_key=True);value=Column(String,default='')
+class CourseSession(Base):
+ __tablename__='course_sessions';id=Column(String,primary_key=True,default=uid);date=Column(String);campus=Column(String,default='ALL');sessionType=Column('session_type',String,default='常態課程');title=Column(String,default='');timeSlot=Column('time_slot',String,default='');maxStudents=Column('max_students',Integer,default=0);isOpen=Column('is_open',Boolean,default=True);createdBy=Column('created_by',String,default='');createdAt=Column('created_at',String,default='')
+class CourseBooking(Base):
+ __tablename__='course_bookings';id=Column(String,primary_key=True,default=uid);session_id=Column(String,ForeignKey('course_sessions.id'));student_id=Column(String,ForeignKey('students.id'));bookedAt=Column('booked_at',String,default='');__table_args__=(UniqueConstraint('session_id','student_id'),)
 
 def ensure_schema():
  Base.metadata.create_all(engine)
@@ -112,6 +119,32 @@ def ensure_schema():
   conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS campuses JSON"))
   conn.execute(text("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS audience VARCHAR DEFAULT 'all'"))
   conn.execute(text("UPDATE announcements SET audience = 'all' WHERE audience IS NULL OR audience = ''"))
+  conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('booking_enabled', '1') ON CONFLICT (key) DO NOTHING"))
+  conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('line_enabled', '0') ON CONFLICT (key) DO NOTHING"))
+  conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('line_url', '') ON CONFLICT (key) DO NOTHING"))
+  conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('line_label', '加入官方 LINE 聯繫') ON CONFLICT (key) DO NOTHING"))
+
+def get_setting_str(db,key:str,default:str='')->str:
+ row=db.get(SystemSetting,key)
+ return row.value if row and row.value is not None else default
+
+def set_setting_str(db,key:str,value:str):
+ row=db.get(SystemSetting,key)
+ if not row:
+  db.add(SystemSetting(key=key,value=value))
+ else:
+  row.value=value
+
+def get_booking_enabled(db)->bool:
+ return get_setting_str(db,'booking_enabled','1')=='1'
+
+def get_all_settings_dict(db)->dict:
+ return {
+  'bookingEnabled':get_booking_enabled(db),
+  'lineEnabled':get_setting_str(db,'line_enabled','0')=='1',
+  'lineUrl':get_setting_str(db,'line_url',''),
+  'lineLabel':get_setting_str(db,'line_label','加入官方 LINE 聯繫') or '加入官方 LINE 聯繫'
+ }
 
 def dbdep():
  with Session() as db:yield db
@@ -217,6 +250,301 @@ def logout(request:Request,response:Response,db=Depends(dbdep)):
 
 @app.get('/api/me')
 def me(u=Depends(auth)):return {'role':u.role,'name':u.name,'username':u.username,'campuses':user_campuses(u)}
+
+# ==================== 系統功能開關 & LINE 連結設定 ====================
+@app.get('/api/public-config')
+def get_public_config(db=Depends(dbdep)):
+ enabled=get_setting_str(db,'line_enabled','0')=='1'
+ url=get_setting_str(db,'line_url','')
+ label=get_setting_str(db,'line_label','加入官方 LINE 聯繫') or '加入官方 LINE 聯繫'
+ return {'lineEnabled':bool(enabled and url),'lineUrl':url if enabled else '','lineLabel':label}
+
+@app.get('/api/settings')
+def get_settings(db=Depends(dbdep),u=Depends(auth)):
+ return get_all_settings_dict(db)
+
+class SettingUpdate(BaseModel):
+ bookingEnabled:bool|None=None
+ lineEnabled:bool|None=None
+ lineUrl:str|None=None
+ lineLabel:str|None=None
+
+@app.patch('/api/settings')
+def update_settings(p:SettingUpdate,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ details=[]
+ if p.bookingEnabled is not None:
+  val='1' if p.bookingEnabled else '0'
+  set_setting_str(db,'booking_enabled',val)
+  details.append(f'booking_enabled={val}')
+ if p.lineUrl is not None:
+  url=(p.lineUrl or '').strip()
+  if url and not re.match(r'^https?://',url,re.IGNORECASE):
+   raise HTTPException(400,'LINE 連結網址須以 http:// 或 https:// 開頭')
+  set_setting_str(db,'line_url',url[:500])
+  details.append('line_url_updated')
+ if p.lineLabel is not None:
+  lbl=clean_text(p.lineLabel)[:40] or '加入官方 LINE 聯繫'
+  set_setting_str(db,'line_label',lbl)
+  details.append(f'line_label={lbl}')
+ if p.lineEnabled is not None:
+  if p.lineEnabled:
+   cur_url=(p.lineUrl if p.lineUrl is not None else get_setting_str(db,'line_url','')).strip()
+   if not cur_url:
+    raise HTTPException(400,'請先設定 LINE 連結網址，再開啟顯示功能')
+  val='1' if p.lineEnabled else '0'
+  set_setting_str(db,'line_enabled',val)
+  details.append(f'line_enabled={val}')
+ log(db,u,'update_settings',detail=';'.join(details))
+ db.commit()
+ return get_all_settings_dict(db)
+
+# ==================== 課程/友誼賽預約 ====================
+def serialize_course_session(db,cs:CourseSession,u):
+ bookings=db.scalars(select(CourseBooking).where(CourseBooking.session_id==cs.id)).all()
+ st_map={s.id:s for s in db.scalars(select(Student).where(Student.id.in_([b.student_id for b in bookings]))).all()} if bookings else {}
+ att_map={a.student_id:a for a in db.scalars(select(Attendance).where(Attendance.date==cs.date)).all()}
+ booked_list=[]
+ for b in bookings:
+  st=st_map.get(b.student_id)
+  if not st:continue
+  if u.role=='admin' and st.campus not in user_campuses(u):continue
+  att=att_map.get(st.id)
+  booked_list.append({
+   'bookingId':b.id,
+   'studentId':st.id,
+   'studentName':st.name,
+   'number':st.number or '',
+   'campus':st.campus,
+   'remainingClasses':int(st.remainingClasses or 0),
+   'remainingLeaves':int(st.remainingLeaves or 0),
+   'bookedAt':b.bookedAt or '',
+   'attendanceStatus':att.status if att else ''
+  })
+ booked_list.sort(key=lambda x:(x['campus'],x['number'],x['studentName']))
+ my_booked=False
+ if u.role=='parent' and u.student_id:
+  my_booked=any(b.student_id==u.student_id for b in bookings)
+ return {
+  'id':cs.id,
+  'date':cs.date,
+  'campus':cs.campus or 'ALL',
+  'sessionType':cs.sessionType or '常態課程',
+  'title':cs.title or '',
+  'timeSlot':cs.timeSlot or '',
+  'maxStudents':int(cs.maxStudents or 0),
+  'isOpen':bool(cs.isOpen),
+  'createdBy':cs.createdBy or '',
+  'createdAt':cs.createdAt or '',
+  'bookedCount':len(bookings),
+  'myBooked':my_booked,
+  'bookedStudents':booked_list if u.role!='parent' else []
+ }
+
+@app.get('/api/course-sessions')
+def list_course_sessions(db=Depends(dbdep),u=Depends(auth)):
+ enabled=get_booking_enabled(db)
+ rows=db.scalars(select(CourseSession).order_by(CourseSession.date.desc(),CourseSession.timeSlot.asc())).all()
+ if u.role=='parent':
+  if not enabled:
+   return {'enabled':False,'sessions':[]}
+  st=db.get(Student,u.student_id)
+  sc=st.campus if st else ''
+  today_s=tw_today()
+  rows=[r for r in rows if (r.campus in ('ALL',sc)) and r.date>=today_s]
+  rows.sort(key=lambda r:(r.date,r.timeSlot or ''))
+ elif u.role=='admin':
+  ac=user_campuses(u)
+  rows=[r for r in rows if r.campus in ('ALL',*ac)]
+ return {'enabled':enabled,'sessions':[serialize_course_session(db,r,u) for r in rows]}
+
+class CourseSessionIn(BaseModel):
+ date:str
+ campus:str='ALL'
+ sessionType:str='常態課程'
+ title:str=''
+ timeSlot:str=''
+ maxStudents:int=0
+ isOpen:bool=True
+
+def validate_course_session_in(u,p:CourseSessionIn):
+ try:
+  dt_str=parse_iso_date(p.date)
+ except (ValueError,TypeError):
+  raise HTTPException(400,'日期格式錯誤，請使用 YYYY-MM-DD')
+ stype=clean_text(p.sessionType) or '常態課程'
+ if stype not in SESSION_TYPES:
+  raise HTTPException(400,'場次類型須為「常態課程」或「友誼賽」')
+ target=clean_text(p.campus) or 'ALL'
+ if target=='ALL':
+  if u.role=='admin':
+   ac=user_campuses(u)
+   if len(ac)<len(ALL_CAMPUSES):
+    target=ac[0]
+ elif target not in ALL_CAMPUSES:
+  raise HTTPException(400,'分館選擇錯誤')
+ elif u.role=='admin' and target not in user_campuses(u):
+  raise HTTPException(403,f'您沒有「{target}」的開課權限')
+ max_s=int(p.maxStudents or 0)
+ if max_s<0:raise HTTPException(400,'人數上限不可為負數')
+ return dt_str,target,stype,clean_text(p.title)[:100] or stype,clean_text(p.timeSlot)[:40],max_s
+
+@app.post('/api/course-sessions')
+def create_course_session(p:CourseSessionIn,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ dt_str,target,stype,title,time_slot,max_s=validate_course_session_in(u,p)
+ cs=CourseSession(
+  date=dt_str,
+  campus=target,
+  sessionType=stype,
+  title=title,
+  timeSlot=time_slot,
+  maxStudents=max_s,
+  isOpen=bool(p.isOpen),
+  createdBy=u.name or u.username,
+  createdAt=tw_now_str()
+ )
+ db.add(cs)
+ log(db,u,'create_course_session',detail=f'{dt_str} {target} {stype}')
+ db.commit()
+ return {'id':cs.id}
+
+@app.patch('/api/course-sessions/{csid}')
+def update_course_session(csid:str,p:CourseSessionIn,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ cs=db.get(CourseSession,csid)
+ if not cs:raise HTTPException(404,'場次不存在')
+ if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
+  raise HTTPException(403,'無權編輯此場次')
+ dt_str,target,stype,title,time_slot,max_s=validate_course_session_in(u,p)
+ cs.date=dt_str
+ cs.campus=target
+ cs.sessionType=stype
+ cs.title=title
+ cs.timeSlot=time_slot
+ cs.maxStudents=max_s
+ cs.isOpen=bool(p.isOpen)
+ log(db,u,'update_course_session',detail=f'{dt_str} {target} {title}')
+ db.commit()
+ return {'ok':True}
+
+@app.patch('/api/course-sessions/{csid}/toggle')
+def toggle_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ cs=db.get(CourseSession,csid)
+ if not cs:raise HTTPException(404,'場次不存在')
+ if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
+  raise HTTPException(403,'無權操作此場次')
+ cs.isOpen=not bool(cs.isOpen)
+ log(db,u,'toggle_course_session',detail=f'{cs.date} {cs.title} -> open={cs.isOpen}')
+ db.commit()
+ return {'ok':True,'isOpen':cs.isOpen}
+
+@app.delete('/api/course-sessions/{csid}')
+def delete_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ cs=db.get(CourseSession,csid)
+ if not cs:raise HTTPException(404,'場次不存在')
+ if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
+  raise HTTPException(403,'無權刪除此場次')
+ for b in db.scalars(select(CourseBooking).where(CourseBooking.session_id==csid)).all():
+  db.delete(b)
+ log(db,u,'delete_course_session',detail=f'{cs.date} {cs.title}')
+ db.delete(cs)
+ db.commit()
+ return {'ok':True}
+
+class AdminAddBookingIn(BaseModel):
+ studentId:str
+ autoCheckinPresent:bool=False
+
+@app.post('/api/course-sessions/{csid}/admin-book')
+def admin_add_booking(csid:str,p:AdminAddBookingIn,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ cs=db.scalar(select(CourseSession).where(CourseSession.id==csid).with_for_update())
+ if not cs:raise HTTPException(404,'找不到該課程場次')
+ if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
+  raise HTTPException(403,'無權操作此場次')
+ st=student(db,p.studentId,lock=True,u=u)
+ if cs.campus not in ('ALL',st.campus):
+  raise HTTPException(400,f'學員「{st.name}」所屬為{st.campus}，與此場次分館不符')
+ existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
+ if existing:
+  raise HTTPException(409,f'「{st.name}」已在此場次預約名單中')
+ db.add(CourseBooking(session_id=csid,student_id=st.id,bookedAt=f'{tw_now_str()} (管理員新增)'))
+ log(db,u,'admin_add_booking',st.id,f'{cs.date} {cs.title}')
+ if p.autoCheckinPresent:
+  if not db.scalar(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)):
+   if int(st.remainingClasses or 0)<1:
+    raise HTTPException(409,f'「{st.name}」剩餘堂數不足，無法同時登記到課')
+   leg=int(st.legacyClasses or 0)
+   if leg>0:
+    st.legacyClasses=leg-1
+    deducted_from='legacy'
+   else:
+    deducted_from='plan'
+   st.remainingClasses=int(st.remainingClasses)-1
+   db.add(Attendance(student_id=st.id,date=cs.date,campus=st.campus,status='present',note='',deductedFrom=deducted_from))
+   log(db,u,'attendance',st.id,f'present:{deducted_from}')
+ db.commit()
+ return {'ok':True}
+
+@app.delete('/api/course-sessions/{csid}/admin-book/{sid}')
+def admin_remove_booking(csid:str,sid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ cs=db.get(CourseSession,csid)
+ if not cs:raise HTTPException(404,'找不到該課程場次')
+ if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
+  raise HTTPException(403,'無權操作此場次')
+ st=student(db,sid,u=u)
+ existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
+ if not existing:raise HTTPException(404,'該學員不在此場次名單中')
+ if db.scalar(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)):
+  raise HTTPException(409,'該學員當日已點名，請先按「取消重設」點名狀態後再移除預約')
+ db.delete(existing)
+ log(db,u,'admin_remove_booking',st.id,f'{cs.date} {cs.title}')
+ db.commit()
+ return {'ok':True}
+
+@app.post('/api/course-sessions/{csid}/book')
+def book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'parent')
+ if not get_booking_enabled(db):
+  raise HTTPException(403,'目前尚未開放線上預約上課功能')
+ cs=db.scalar(select(CourseSession).where(CourseSession.id==csid).with_for_update())
+ if not cs:raise HTTPException(404,'找不到該課程場次')
+ if not cs.isOpen:raise HTTPException(409,'此場次已關閉報名')
+ if cs.date<tw_today():raise HTTPException(400,'無法預約已過去的日期')
+ st=db.get(Student,u.student_id)
+ if not st:raise HTTPException(404,'找不到學員資料')
+ if cs.campus not in ('ALL',st.campus):
+  raise HTTPException(403,'此場次不開放給您所屬分館')
+ existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
+ if existing:raise HTTPException(409,'您已預約此場次')
+ current_count=len(db.scalars(select(CourseBooking).where(CourseBooking.session_id==csid)).all())
+ if int(cs.maxStudents or 0)>0 and current_count>=int(cs.maxStudents):
+  raise HTTPException(409,'此場次預約人數已額滿')
+ db.add(CourseBooking(session_id=csid,student_id=st.id,bookedAt=tw_now_str()))
+ log(db,u,'book_course_session',st.id,f'{cs.date} {cs.title}')
+ db.commit()
+ return {'ok':True}
+
+@app.delete('/api/course-sessions/{csid}/book')
+def cancel_book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'parent')
+ cs=db.get(CourseSession,csid)
+ if not cs:raise HTTPException(404,'找不到該課程場次')
+ st=db.get(Student,u.student_id)
+ if not st:raise HTTPException(404,'找不到學員資料')
+ if db.scalar(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)):
+  raise HTTPException(409,'當日教練已完成點名，無法直接取消預約，請聯繫教練')
+ existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
+ if not existing:raise HTTPException(404,'尚未預約此場次')
+ db.delete(existing)
+ log(db,u,'cancel_book_course_session',st.id,f'{cs.date} {cs.title}')
+ db.commit()
+ return {'ok':True}
+# =====================================================================
 
 # ==================== 公告系統（分館 × 群組 × 置頂） ====================
 def validate_announcement_scope(u,campus_raw:str,audience_raw:str):
@@ -408,7 +736,7 @@ def delete_student(sid:str,db=Depends(dbdep),u=Depends(auth)):
  for account in accounts:
   for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
   db.delete(account)
- for model in (Attendance,Renewal):
+ for model in (Attendance,Renewal,CourseBooking):
   for record in db.scalars(select(model).where(model.student_id==sid)).all():db.delete(record)
  log(db,u,'delete_student',sid,st.name)
  db.delete(st);db.commit();return {'ok':True}
