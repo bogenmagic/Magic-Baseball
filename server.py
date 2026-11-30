@@ -103,7 +103,7 @@ class SessionToken(Base):
 class SystemSetting(Base):
  __tablename__='system_settings';key=Column(String,primary_key=True);value=Column(String,default='')
 class CourseSession(Base):
- __tablename__='course_sessions';id=Column(String,primary_key=True,default=uid);date=Column(String);campus=Column(String,default='ALL');sessionType=Column('session_type',String,default='常態課程');title=Column(String,default='');timeSlot=Column('time_slot',String,default='');maxStudents=Column('max_students',Integer,default=0);isOpen=Column('is_open',Boolean,default=True);createdBy=Column('created_by',String,default='');createdAt=Column('created_at',String,default='')
+ __tablename__='course_sessions';id=Column(String,primary_key=True,default=uid);date=Column(String);campus=Column(String,default='ALL');sessionType=Column('session_type',String,default='常態課程');title=Column(String,default='');location=Column('location',String,default='');timeSlot=Column('time_slot',String,default='');maxStudents=Column('max_students',Integer,default=0);isOpen=Column('is_open',Boolean,default=True);createdBy=Column('created_by',String,default='');createdAt=Column('created_at',String,default='')
 class CourseBooking(Base):
  __tablename__='course_bookings';id=Column(String,primary_key=True,default=uid);session_id=Column(String,ForeignKey('course_sessions.id'));student_id=Column(String,ForeignKey('students.id'));bookedAt=Column('booked_at',String,default='');__table_args__=(UniqueConstraint('session_id','student_id'),)
 
@@ -119,6 +119,8 @@ def ensure_schema():
   conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS campuses JSON"))
   conn.execute(text("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS audience VARCHAR DEFAULT 'all'"))
   conn.execute(text("UPDATE announcements SET audience = 'all' WHERE audience IS NULL OR audience = ''"))
+  conn.execute(text("ALTER TABLE course_sessions ADD COLUMN IF NOT EXISTS location VARCHAR DEFAULT ''"))
+  conn.execute(text("UPDATE course_sessions SET location = '' WHERE location IS NULL"))
   conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('booking_enabled', '1') ON CONFLICT (key) DO NOTHING"))
   conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('line_enabled', '0') ON CONFLICT (key) DO NOTHING"))
   conn.execute(text("INSERT INTO system_settings (key, value) VALUES ('line_url', '') ON CONFLICT (key) DO NOTHING"))
@@ -331,6 +333,7 @@ def serialize_course_session(db,cs:CourseSession,u):
   'campus':cs.campus or 'ALL',
   'sessionType':cs.sessionType or '常態課程',
   'title':cs.title or '',
+  'location':cs.location or '',
   'timeSlot':cs.timeSlot or '',
   'maxStudents':int(cs.maxStudents or 0),
   'isOpen':bool(cs.isOpen),
@@ -363,6 +366,7 @@ class CourseSessionIn(BaseModel):
  campus:str='ALL'
  sessionType:str='常態課程'
  title:str=''
+ location:str=''
  timeSlot:str=''
  maxStudents:int=0
  isOpen:bool=True
@@ -387,17 +391,18 @@ def validate_course_session_in(u,p:CourseSessionIn):
   raise HTTPException(403,f'您沒有「{target}」的開課權限')
  max_s=int(p.maxStudents or 0)
  if max_s<0:raise HTTPException(400,'人數上限不可為負數')
- return dt_str,target,stype,clean_text(p.title)[:100] or stype,clean_text(p.timeSlot)[:40],max_s
+ return dt_str,target,stype,clean_text(p.title)[:100] or stype,clean_text(p.location)[:100],clean_text(p.timeSlot)[:40],max_s
 
 @app.post('/api/course-sessions')
 def create_course_session(p:CourseSessionIn,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'admin','superadmin')
- dt_str,target,stype,title,time_slot,max_s=validate_course_session_in(u,p)
+ dt_str,target,stype,title,location,time_slot,max_s=validate_course_session_in(u,p)
  cs=CourseSession(
   date=dt_str,
   campus=target,
   sessionType=stype,
   title=title,
+  location=location,
   timeSlot=time_slot,
   maxStudents=max_s,
   isOpen=bool(p.isOpen),
@@ -405,7 +410,7 @@ def create_course_session(p:CourseSessionIn,db=Depends(dbdep),u=Depends(auth)):
   createdAt=tw_now_str()
  )
  db.add(cs)
- log(db,u,'create_course_session',detail=f'{dt_str} {target} {stype}')
+ log(db,u,'create_course_session',detail=f'{dt_str} {target} {stype} {location}'.strip())
  db.commit()
  return {'id':cs.id}
 
@@ -416,15 +421,16 @@ def update_course_session(csid:str,p:CourseSessionIn,db=Depends(dbdep),u=Depends
  if not cs:raise HTTPException(404,'場次不存在')
  if u.role=='admin' and cs.campus not in ('ALL',*user_campuses(u)):
   raise HTTPException(403,'無權編輯此場次')
- dt_str,target,stype,title,time_slot,max_s=validate_course_session_in(u,p)
+ dt_str,target,stype,title,location,time_slot,max_s=validate_course_session_in(u,p)
  cs.date=dt_str
  cs.campus=target
  cs.sessionType=stype
  cs.title=title
+ cs.location=location
  cs.timeSlot=time_slot
  cs.maxStudents=max_s
  cs.isOpen=bool(p.isOpen)
- log(db,u,'update_course_session',detail=f'{dt_str} {target} {title}')
+ log(db,u,'update_course_session',detail=f'{dt_str} {target} {title} {location}'.strip())
  db.commit()
  return {'ok':True}
 
