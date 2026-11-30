@@ -40,7 +40,24 @@ function App(){
   const openForm=(value)=>{ME('');F(value)};
   const btn=(label,fn,style='bg-slate-800 text-white')=><button type="button" className={'rounded px-3 py-1.5 text-sm font-bold m-1 '+style+' '+(/\btext-(?:white|blue-950|amber-950)\b/.test(style)?'':'text-white')} onClick={fn}>{label}</button>;
 
-  if(!user)return <div className="max-w-md mx-auto mt-14 bg-white p-8 rounded-2xl shadow"><img src="/static/logo.jpg" className="w-28 h-28 mx-auto rounded-full"/><h1 className="text-center text-2xl font-black text-blue-950 my-4">魔法棒球學院</h1><form onSubmit={e=>{e.preventDefault();call(async()=>{U(await api('/login','POST',login))})}}><input className="border p-3 rounded w-full mb-3" placeholder="帳號／家長手機" value={login.username} onChange={e=>L({...login,username:e.target.value})}/><input className="border p-3 rounded w-full mb-3" type="password" placeholder="密碼" value={login.password} onChange={e=>L({...login,password:e.target.value})}/><button className="bg-blue-950 text-white p-3 rounded w-full font-bold">登入</button></form><p className="text-red-600 mt-3">{msg}</p></div>;
+  if(!user)return (
+    <div
+      className="min-h-screen flex items-center justify-center p-4 bg-cover bg-center bg-no-repeat relative"
+      style={{backgroundImage:"url('/static/login-bg.jpg')"}}
+    >
+      <div className="absolute inset-0 bg-slate-950/60"></div>
+      <div className="relative z-10 max-w-md w-full bg-white/95 backdrop-blur-sm p-8 rounded-2xl shadow-2xl">
+        <img src="/static/logo.jpg" className="w-28 h-28 mx-auto rounded-full shadow"/>
+        <h1 className="text-center text-2xl font-black text-blue-950 my-4">魔法棒球學院</h1>
+        <form onSubmit={e=>{e.preventDefault();call(async()=>{U(await api('/login','POST',login))})}}>
+          <input className="border p-3 rounded w-full mb-3" placeholder="帳號／家長手機" value={login.username} onChange={e=>L({...login,username:e.target.value})}/>
+          <input className="border p-3 rounded w-full mb-3" type="password" placeholder="密碼" value={login.password} onChange={e=>L({...login,password:e.target.value})}/>
+          <button className="bg-blue-950 text-white p-3 rounded w-full font-bold hover:bg-blue-900 transition">登入</button>
+        </form>
+        {msg&&<p className="text-red-600 mt-3 text-sm font-bold">{msg}</p>}
+      </div>
+    </div>
+  );
 
   return <>
   <header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 items-center justify-between">
