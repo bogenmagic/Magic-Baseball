@@ -31,6 +31,7 @@ def clean_text(raw)->str:
 def normalize_phone(raw)->str:
  s=clean_text(raw)
  if not s:return ''
+ s=re.split(r'[/,、;；\n]',s)[0].strip()
  digits=re.sub(r'\D','',s)
  if digits.startswith('8860') and len(digits)==13:digits=digits[3:]
  elif digits.startswith('886') and len(digits)==12:digits='0'+digits[3:]
@@ -41,13 +42,58 @@ def parse_iso_date(raw)->str:
  if isinstance(raw,(date,datetime)):
   return raw.date().isoformat() if isinstance(raw,datetime) else raw.isoformat()
  if isinstance(raw,(int,float)):
+  num_str=str(int(raw))
+  if len(num_str)==8 and num_str.startswith(('19','20')):
+   s=f'{num_str[:4]}-{num_str[4:6]}-{num_str[6:8]}'
+   date.fromisoformat(s)
+   return s
+  if len(num_str)==7 and num_str.startswith('1'):
+   y=int(num_str[:3])+1911
+   s=f'{y:04d}-{int(num_str[3:5]):02d}-{int(num_str[5:7]):02d}'
+   date.fromisoformat(s)
+   return s
   return (date(1899,12,30)+timedelta(days=int(raw))).isoformat()
- s=clean_text(raw).replace('/','-')
+ s=clean_text(raw)
+ if not s:
+  raise ValueError('日期為空')
+ s=s.split(' ')[0].replace('/','-').replace('.','-')
+ s=re.sub(r'^民國','',s)
  parts=s.split('-')
  if len(parts)==3:
-  s=f'{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}'
+  y=int(parts[0])
+  if 1<=y<1911:
+   y+=1911
+  s=f'{y:04d}-{int(parts[1]):02d}-{int(parts[2]):02d}'
+ elif len(parts)==1 and len(s)==8 and s.isdigit():
+  s=f'{s[:4]}-{s[4:6]}-{s[6:8]}'
+ elif len(parts)==1 and len(s)==7 and s.isdigit():
+  s=f'{int(s[:3])+1911:04d}-{int(s[3:5]):02d}-{int(s[5:7]):02d}'
  date.fromisoformat(s)
  return s
+
+def normalize_campus_alias(raw:str)->str:
+ c=clean_text(raw)
+ alias_map={
+  '仁德':'仁德學院',
+  '仁德館':'仁德學院',
+  '仁德分館':'仁德學院',
+  '南英':'南英學院',
+  '南英館':'南英學院',
+  '南英分館':'南英學院',
+ }
+ return alias_map.get(c,c)
+
+def normalize_plan_alias(raw:str)->str:
+ p=clean_text(raw).upper().replace('方案','').strip()
+ if p in ('A','11','11堂'):return 'A'
+ if p in ('B','12','12堂'):return 'B'
+ return p
+
+def normalize_student_type(raw:str)->str:
+ st=clean_text(raw)
+ if not st or st in ('新生','新學員','新'):return '新生'
+ if st in ('舊生','舊學員','舊'):return '舊生'
+ return st
 
 def is_valid_iso_date(s:str)->bool:
  if not s:return False
@@ -761,6 +807,122 @@ def addstudent(p:StudentIn,db=Depends(dbdep),u=Depends(auth)):
    existing_user.name=clean_text(p.parentName)
  log(db,u,'add_student',s.id,f'parent_grouped={bool(existing_user)}');db.commit();return {'id':s.id,'grouped':bool(existing_user)}
 
+class StudentEditIn(BaseModel):
+ name:str
+ number:str=''
+ campus:str
+ parentName:str=''
+ parentPhone:str
+ studentType:str='新生'
+ planType:str='A'
+ purchaseDate:str
+ expiryDate:str=''
+
+@app.patch('/api/students/{sid}')
+def edit_student(sid:str,p:StudentEditIn,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ st=student(db,sid,lock=True,u=u)
+ new_name=clean_text(p.name)
+ new_phone=normalize_phone(p.parentPhone)
+ new_campus=clean_text(p.campus)
+ new_number=clean_text(p.number)
+ new_parent_name=clean_text(p.parentName)
+ new_stype=clean_text(p.studentType)
+ new_plan=clean_text(p.planType)
+ if not new_name:raise HTTPException(400,'請填寫學員姓名')
+ if not re.fullmatch(r'09\d{8}',new_phone):raise HTTPException(400,'請填寫正確家長手機（09 開頭 10 碼）')
+ if new_campus not in ALL_CAMPUSES:raise HTTPException(400,'分館選擇錯誤')
+ check_campus_access(u,new_campus)
+ if new_stype not in ('新生','舊生'):raise HTTPException(400,'新舊生選項錯誤')
+ if new_plan not in ('A','B'):raise HTTPException(400,'方案選項錯誤')
+ try:
+  new_purchase_dt=parse_iso_date(p.purchaseDate)
+ except (ValueError,TypeError):
+  raise HTTPException(400,'購買生效日期格式錯誤，請使用 YYYY-MM-DD')
+ raw_exp=clean_text(p.expiryDate)
+ if not raw_exp or raw_exp==NO_EXPIRY_LABEL:
+  new_exp_dt=NO_EXPIRY_LABEL
+ else:
+  try:
+   new_exp_dt=parse_iso_date(raw_exp)
+  except (ValueError,TypeError):
+   raise HTTPException(400,'到期日格式錯誤（請填寫 YYYY-MM-DD 或留空代表不限期）')
+
+ dup_st=db.scalar(select(Student).where(Student.parentPhone==new_phone,Student.name==new_name,Student.id!=sid))
+ if dup_st:
+  raise HTTPException(409,f'手機號碼 {new_phone} 下已存在名為「{new_name}」的學員')
+
+ old_phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
+ if new_phone!=old_phone:
+  target_user=db.scalar(select(User).where(User.username==new_phone))
+  if target_user and target_user.role!='parent':
+   raise HTTPException(409,'此新手機號碼已被系統管理員帳號使用')
+
+  old_siblings=db.scalars(select(Student).where(Student.parentPhone==old_phone,Student.id!=sid)).all() if old_phone else []
+  old_user=db.scalar(select(User).where(User.username==old_phone,User.role=='parent')) if old_phone else None
+
+  if target_user:
+   if not target_user.student_id:
+    target_user.student_id=st.id
+   if new_parent_name and not target_user.name:
+    target_user.name=new_parent_name
+   if old_user and old_user.id!=target_user.id:
+    if old_siblings:
+     if old_user.student_id==st.id:
+      old_user.student_id=old_siblings[0].id
+    else:
+     for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==old_user.id)).all():
+      db.delete(sess)
+     db.delete(old_user)
+  else:
+   if old_user and not old_siblings:
+    old_user.username=new_phone
+    if new_parent_name:
+     old_user.name=new_parent_name
+    for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==old_user.id)).all():
+     db.delete(sess)
+   else:
+    if old_user and old_siblings and old_user.student_id==st.id:
+     old_user.student_id=old_siblings[0].id
+    db.add(User(
+     username=new_phone,
+     name=new_parent_name or new_name,
+     password_hash=ph.hash(secrets.token_urlsafe(32)),
+     password_plain='',
+     role='parent',
+     active=False,
+     student_id=st.id
+    ))
+ else:
+  cur_user=db.scalar(select(User).where(User.username==new_phone,User.role=='parent'))
+  if cur_user and new_parent_name:
+   cur_user.name=new_parent_name
+
+ changes=[]
+ if st.name!=new_name:changes.append(f'姓名:{st.name}->{new_name}')
+ if (st.number or '')!=new_number:changes.append(f'背號:{st.number}->{new_number}')
+ if st.campus!=new_campus:changes.append(f'分館:{st.campus}->{new_campus}')
+ if (st.parentName or '')!=new_parent_name:changes.append(f'家長:{st.parentName}->{new_parent_name}')
+ if old_phone!=new_phone:changes.append(f'電話:{old_phone}->{new_phone}')
+ if st.studentType!=new_stype:changes.append(f'新舊生:{st.studentType}->{new_stype}')
+ if st.planType!=new_plan:changes.append(f'方案:{st.planType}->{new_plan}')
+ if st.purchaseDate!=new_purchase_dt:changes.append(f'生效日:{st.purchaseDate}->{new_purchase_dt}')
+ if st.expiryDate!=new_exp_dt:changes.append(f'到期日:{st.expiryDate}->{new_exp_dt}')
+
+ st.name=new_name
+ st.number=new_number
+ st.campus=new_campus
+ st.parentName=new_parent_name
+ st.parentPhone=new_phone
+ st.studentType=new_stype
+ st.planType=new_plan
+ st.purchaseDate=new_purchase_dt
+ st.expiryDate=new_exp_dt
+
+ log(db,u,'edit_student',st.id,';'.join(changes) if changes else 'no_change')
+ db.commit()
+ return {'ok':True}
+
 @app.get('/api/students/{sid}/account')
 def student_account(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'admin','superadmin')
@@ -787,7 +949,6 @@ def delete_student(sid:str,db=Depends(dbdep),u=Depends(auth)):
  phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
  siblings=db.scalars(select(Student).where(Student.parentPhone==phone,Student.id!=sid)).all() if phone else []
  if siblings:
-  # 同一家長名下還有其他小朋友：保留家長帳號，僅更新預設 student_id 指向其他兄弟姊妹
   account=find_parent_account(db,st)
   if account and account.student_id==sid:
    account.student_id=siblings[0].id
@@ -1010,6 +1171,7 @@ def import_template(u=Depends(auth)):
  sh2.append(['新舊生為「舊生」時：請填入「原本剩餘堂數」（數字），舊生原本堂數不計算到期日；後續新購方案時才開始計算到期日，且上課優先扣除原本剩餘堂數。'])
  sh2.append(['家長電話：整欄已設定為純文字格式（@），直接輸入 0912345678 即可保留開頭的 0。'])
  sh2.append(['同家長多位學員：若同一位家長有多位小朋友，家長電話填寫相同號碼即可，系統會自動歸納在同一個家長帳號下。'])
+ sh2.append(['重複匯入更新：若系統內已存在相同「家長手機＋學員姓名」的學員，匯入時會自動覆寫更新該學員資料（並保留原本已領取的裝備紀錄）。'])
  sh2.append(['不含密碼：新建的家長帳號預設停用，需由超級管理員重設密碼並啟用（若歸入既有已啟用家長，則沿用原帳號與密碼）。'])
  sh2.append(['方案 A：11 堂/4 個月/4 次請假；方案 B：12 堂/6 個月/8 次請假。'])
  b=io.BytesIO();w.save(b);b.seek(0)
@@ -1021,84 +1183,198 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
  allowed_campuses=user_campuses(u)
  from openpyxl import load_workbook
  raw=await request.body()
- if len(raw)>3_000_000:raise HTTPException(413,'檔案超過 3 MB 限制')
- if not raw.startswith(b'PK') :raise HTTPException(400,'請上傳 .xlsx Excel 檔案')
+ if len(raw)>3_000_000:raise HTTPException(413,'檔案大小超過 3 MB 限制，請分批匯入')
+ if not raw.startswith(b'PK'):raise HTTPException(400,'檔案格式不符：請上傳標準 .xlsx 格式的 Excel 檔案（不支援 .xls 或 .csv）')
  try:
   w=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
   sh=w['學員匯入'] if '學員匯入' in w.sheetnames else w.active
   rows=sh.iter_rows(values_only=True)
-  header=[clean_text(v) for v in next(rows)]
+  first_row=next(rows,None)
+  if not first_row:raise HTTPException(400,'Excel 工作表為空，請確認第一列是否包含欄位標題')
+  header=[clean_text(v) for v in first_row]
   missing=[h for h in REQUIRED_IMPORT_HEADERS if h not in header]
-  if missing:raise HTTPException(400,'缺少欄位：'+', '.join(missing))
+  if missing:raise HTTPException(400,f'缺少必要欄位：【{"、".join(missing)}】。請勿修改第一列標題名稱，或重新下載匯入範本。')
   idx={h:header.index(h) for h in header if h}
   prepared=[];errors=[];seen_student_keys=set()
   for excel_row,values in enumerate(rows,2):
-   if excel_row>502:raise HTTPException(400,'單次最多匯入 500 位學員')
+   if excel_row>502:raise HTTPException(400,'單次匯入上限為 500 筆資料，請拆分成多個檔案後再試')
    if not any(v is not None and clean_text(v) for v in values):continue
+   def raw_val(k):
+    if k not in idx:return None
+    i=idx[k]
+    return values[i] if i<len(values) else None
    def val(k):
-    if k not in idx:return ''
-    i=idx[k];v=values[i] if i<len(values) else None
-    return clean_text(v)
+    return clean_text(raw_val(k))
+   row_errs=[]
    name=val('學員姓名')
-   phone=normalize_phone(values[idx['家長電話']] if idx['家長電話']<len(values) else None)
-   campus=val('場域')
-   stype=val('新舊生') or '新生'
-   plan=val('方案').upper().replace('方案','').strip()
-   start_raw=values[idx['購買生效日']] if idx['購買生效日']<len(values) else None
+   raw_phone=val('家長電話')
+   phone=normalize_phone(raw_val('家長電話'))
+   raw_campus=val('場域')
+   campus=normalize_campus_alias(raw_campus)
+   raw_stype=val('新舊生')
+   stype=normalize_student_type(raw_stype)
+   raw_plan=val('方案')
+   plan=normalize_plan_alias(raw_plan)
+   start_raw=raw_val('購買生效日')
+
+   if not name:
+    row_errs.append('【學員姓名】不可為空')
+   if not raw_phone:
+    row_errs.append('【家長電話】不可為空')
+   elif not re.fullmatch(r'09\d{8}',phone):
+    row_errs.append(f'【家長電話】格式錯誤（目前內容："{raw_phone}" → 需為 09 開頭的 10 碼手機號碼）')
+   if campus not in ALL_CAMPUSES:
+    row_errs.append(f'【場域】錯誤（目前內容："{raw_campus}" → 僅允許填寫「{"」或「".join(ALL_CAMPUSES)}」）')
+   elif campus not in allowed_campuses:
+    row_errs.append(f'【場域】權限不足（您無權匯入「{campus}」的學員）')
+   if plan not in ('A','B'):
+    row_errs.append(f'【方案】錯誤（目前內容："{raw_plan}" → 請填寫「A」或「B」）')
+   if stype not in ('新生','舊生'):
+    row_errs.append(f'【新舊生】錯誤（目前內容："{raw_stype}" → 請填寫「新生」或「舊生」）')
+   start=''
    try:
     start=parse_iso_date(start_raw)
    except (ValueError,TypeError):
-    errors.append(f'第 {excel_row} 列：購買生效日格式應為 YYYY-MM-DD');continue
-   if not name or not re.fullmatch(r'09\d{8}',phone):errors.append(f'第 {excel_row} 列：姓名或家長手機格式錯誤（須為 09 開頭 10 碼）');continue
-   if campus not in ALL_CAMPUSES or plan not in ('A','B'):errors.append(f'第 {excel_row} 列：場域或方案錯誤');continue
-   if campus not in allowed_campuses:errors.append(f'第 {excel_row} 列：您無權匯入「{campus}」學員');continue
-   if stype not in ('新生','舊生'):errors.append(f'第 {excel_row} 列：新舊生請填「新生」或「舊生」');continue
-   stu_key=(phone,name)
-   if stu_key in seen_student_keys:errors.append(f'第 {excel_row} 列：檔案內同一家長已有重複學員「{name}」');continue
+    row_errs.append(f'【購買生效日】格式錯誤（目前內容："{clean_text(start_raw)}" → 請填寫如 2026-11-02 或 2026/11/02）')
+
+   leg=0
+   if stype=='舊生':
+    raw_leg=val('原本剩餘堂數') or val('原本堂數')
+    if raw_leg=='':
+     leg=0
+    else:
+     try:
+      leg=int(float(raw_leg))
+      if leg<0:raise ValueError()
+     except ValueError:
+      row_errs.append(f'【原本剩餘堂數】錯誤（目前內容："{raw_leg}" → 舊生須填寫 0 以上的整數）')
+
+   if name and phone:
+    stu_key=(phone,name)
+    if stu_key in seen_student_keys:
+     row_errs.append(f'【檔案內重複】此 Excel 內已有相同家長電話（{phone}）與學員姓名（{name}）')
+    else:
+     seen_student_keys.add(stu_key)
+
+   if row_errs:
+    errors.append(f'第 {excel_row} 列：'+'、'.join(row_errs))
+    continue
 
    c,l,m=(11,4,4) if plan=='A' else (12,8,6)
-   raw_leg=val('原本剩餘堂數') or val('原本堂數')
    if stype=='舊生':
-    if not raw_leg:
-     errors.append(f'第 {excel_row} 列：舊生請填寫「原本剩餘堂數」');continue
-    try:
-     leg=int(float(raw_leg))
-     if leg<0:raise ValueError()
-    except ValueError:
-     errors.append(f'第 {excel_row} 列：原本剩餘堂數須為 0 以上的整數');continue
     tot_c=leg
     rem_c=leg
     exp_dt=NO_EXPIRY_LABEL
    else:
-    leg=0
     tot_c=c
     rem_c=c
     exp_dt=month(start,m)
 
-   seen_student_keys.add(stu_key)
-   prepared.append(dict(name=name,number=val('背號'),campus=campus,parentName=val('家長姓名'),parentPhone=phone,studentType=stype,planType=plan,purchaseDate=start,expiryDate=exp_dt,totalClasses=tot_c,remainingClasses=rem_c,legacyClasses=leg,totalLeaves=l,remainingLeaves=l,jersey=val('制服尺寸'),pants=val('球褲尺寸'),practiceShirt=val('練習衣尺寸')))
+   prepared.append(dict(
+    name=name,
+    number=val('背號'),
+    campus=campus,
+    parentName=val('家長姓名'),
+    parentPhone=phone,
+    studentType=stype,
+    planType=plan,
+    purchaseDate=start,
+    expiryDate=exp_dt,
+    totalClasses=tot_c,
+    remainingClasses=rem_c,
+    legacyClasses=leg,
+    totalLeaves=l,
+    remainingLeaves=l,
+    jersey=val('制服尺寸'),
+    pants=val('球褲尺寸'),
+    practiceShirt=val('練習衣尺寸')
+   ))
   w.close()
  except HTTPException:raise
- except Exception:raise HTTPException(400,'無法讀取 Excel，請使用下載的範本並另存為 .xlsx')
- if not prepared and not errors:raise HTTPException(400,'Excel 沒有學員資料')
- if errors:raise HTTPException(400,'；'.join(errors[:12]))
+ except Exception as ex:
+  raise HTTPException(400,f'無法解析 Excel 檔案（{type(ex).__name__}: {str(ex)}），請確認檔案未加密並另存為 .xlsx 後重試')
+
+ if not prepared and not errors:raise HTTPException(400,'Excel 檔案中沒有找到任何學員資料列（請確認資料是否填寫在第 2 列之後）')
+ if errors:
+  preview='\n'.join(errors[:20])
+  more=f'\n……（共 {len(errors)} 列發生錯誤，請修正後重新整批匯入）' if len(errors)>20 else ''
+  raise HTTPException(400,f'發現以下格式問題（本次未匯入任何資料）：\n{preview}{more}')
+
+ db_errors=[]
+ existing_students_map:dict[tuple[str,str],Student]={}
  for item in prepared:
   existing_u=db.scalar(select(User).where(User.username==item['parentPhone']))
   if existing_u and existing_u.role!='parent':
-   errors.append(item['name']+'：手機號碼 '+item['parentPhone']+' 已被管理員帳號使用')
-  if db.scalar(select(Student.id).where(Student.parentPhone==item['parentPhone'],Student.name==item['name'])):
-   errors.append(item['name']+'：該家長名下已存在同名學員')
- if errors:raise HTTPException(409,'；'.join(errors[:12])+'。本次未匯入任何資料')
+   db_errors.append(f"學員「{item['name']}」：家長手機 {item['parentPhone']} 已被系統管理員帳號占用")
+  existing_st=db.scalar(select(Student).where(Student.parentPhone==item['parentPhone'],Student.name==item['name']).with_for_update())
+  if existing_st:
+   if u.role=='admin' and existing_st.campus not in allowed_campuses:
+    db_errors.append(f"學員「{item['name']}」：該學員原屬「{existing_st.campus}」，您無權覆寫更新其資料")
+   else:
+    existing_students_map[(item['parentPhone'],item['name'])]=existing_st
+
+ if db_errors:
+  preview='\n'.join(db_errors[:20])
+  more=f'\n……（共 {len(db_errors)} 筆衝突）' if len(db_errors)>20 else ''
+  raise HTTPException(409,f'資料庫權限或帳號衝突（本次未匯入任何資料）：\n{preview}{more}')
 
  user_cache:dict[str,User]={}
+ new_student_count=0
+ updated_student_count=0
  new_parent_count=0
  grouped_count=0
+
  for item in prepared:
-  eq=eqdefault()
-  for k in ('jersey','pants','practiceShirt'):eq[k]['size']=item[k]
-  st=Student(name=item['name'],number=item['number'],campus=item['campus'],parentName=item['parentName'],parentPhone=item['parentPhone'],studentType=item['studentType'],planType=item['planType'],purchaseDate=item['purchaseDate'],expiryDate=item['expiryDate'],totalClasses=item['totalClasses'],remainingClasses=item['remainingClasses'],legacyClasses=item['legacyClasses'],totalLeaves=item['totalLeaves'],remainingLeaves=item['remainingLeaves'],equipment=eq)
-  db.add(st);db.flush()
   phone=item['parentPhone']
+  stu_key=(phone,item['name'])
+  existing_st=existing_students_map.get(stu_key)
+
+  if existing_st:
+   cur_eq={**eqdefault(),**(existing_st.equipment or {})}
+   for k in ('jersey','pants','practiceShirt'):
+    if item[k]:
+     cur_eq[k]['size']=item[k]
+   existing_st.number=item['number']
+   existing_st.campus=item['campus']
+   if item['parentName']:
+    existing_st.parentName=item['parentName']
+   existing_st.studentType=item['studentType']
+   existing_st.planType=item['planType']
+   existing_st.purchaseDate=item['purchaseDate']
+   existing_st.expiryDate=item['expiryDate']
+   existing_st.totalClasses=item['totalClasses']
+   existing_st.remainingClasses=item['remainingClasses']
+   existing_st.legacyClasses=item['legacyClasses']
+   existing_st.totalLeaves=item['totalLeaves']
+   existing_st.remainingLeaves=item['remainingLeaves']
+   existing_st.equipment=cur_eq
+   st=existing_st
+   updated_student_count+=1
+   log(db,u,'excel_import_update_student',st.id,f'parent={phone}')
+  else:
+   eq=eqdefault()
+   for k in ('jersey','pants','practiceShirt'):eq[k]['size']=item[k]
+   st=Student(
+    name=item['name'],
+    number=item['number'],
+    campus=item['campus'],
+    parentName=item['parentName'],
+    parentPhone=phone,
+    studentType=item['studentType'],
+    planType=item['planType'],
+    purchaseDate=item['purchaseDate'],
+    expiryDate=item['expiryDate'],
+    totalClasses=item['totalClasses'],
+    remainingClasses=item['remainingClasses'],
+    legacyClasses=item['legacyClasses'],
+    totalLeaves=item['totalLeaves'],
+    remainingLeaves=item['remainingLeaves'],
+    equipment=eq
+   )
+   db.add(st);db.flush()
+   new_student_count+=1
+   log(db,u,'excel_import_student',st.id,f'parent={phone}')
+
   parent_u=user_cache.get(phone) or db.scalar(select(User).where(User.username==phone))
   if not parent_u:
    parent_u=User(username=phone,name=item['parentName'] or item['name'],password_hash=ph.hash(secrets.token_urlsafe(32)),password_plain='',role='parent',active=False,student_id=st.id)
@@ -1111,11 +1387,23 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
     parent_u.student_id=st.id
    if item['parentName'] and not parent_u.name:
     parent_u.name=item['parentName']
-   grouped_count+=1
-  log(db,u,'excel_import_student',st.id,f'parent={phone}')
+   if not existing_st:
+    grouped_count+=1
+
  db.commit()
- extra=f'（其中 {grouped_count} 位自動歸入同家長帳號）' if grouped_count else ''
- return {'ok':True,'imported':len(prepared),'message':f'成功匯入 {len(prepared)} 位學員{extra}；新建 {new_parent_count} 組家長帳號（預設停用，請由超級管理員設定密碼並啟用）'}
+ summary_parts=[f'新增 {new_student_count} 位']
+ if updated_student_count:
+  summary_parts.append(f'自動覆寫更新 {updated_student_count} 位')
+ if grouped_count:
+  summary_parts.append(f'其中 {grouped_count} 位新學員自動歸入同家長帳號')
+ parent_note=f'；新建 {new_parent_count} 組家長帳號（預設停用，請由超級管理員設定密碼並啟用）' if new_parent_count else ''
+ return {
+  'ok':True,
+  'imported':len(prepared),
+  'created':new_student_count,
+  'updated':updated_student_count,
+  'message':f'成功處理 {len(prepared)} 位學員（{"、".join(summary_parts)}）{parent_note}'
+ }
 
 @app.post('/api/students/{sid}/activate-parent')
 def activate_parent(sid:str,db=Depends(dbdep),u=Depends(auth)):
