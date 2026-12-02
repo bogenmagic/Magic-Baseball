@@ -16,6 +16,9 @@ P=Path(__file__).parent
 if not os.getenv('DATABASE_URL'):raise RuntimeError('DATABASE_URL PostgreSQL 未設定')
 engine=create_engine(os.environ['DATABASE_URL'].replace('postgres://','postgresql://',1),pool_pre_ping=True);Session=sessionmaker(engine);Base=declarative_base();ph=PasswordHasher()
 
+DEFAULT_PARENT_PASSWORD='Magic#2026'
+DEFAULT_PARENT_HASH=ph.hash(DEFAULT_PARENT_PASSWORD)
+
 NO_EXPIRY_LABEL='不限期（未購新方案）'
 ALL_CAMPUSES=['仁德學院','南英學院']
 ALL_AUDIENCES=['admin','student','all']
@@ -237,7 +240,7 @@ def student(db,sid,lock=False,u=None):
   check_campus_access(u,s.campus)
  return s
 
-def public(db,s):
+def public(db,s,viewer=None,parent_acc:User|None=None):
  eq={**eqdefault(),**(s.equipment or {})};n=sum(bool(eq[k].get('issued')) for k in eqdefault());eq['status']='已領取' if n==6 else '部分領取' if n else '未領取'
  a=db.scalars(select(Attendance).where(Attendance.student_id==s.id).order_by(Attendance.date.desc())).all();r=db.scalars(select(Renewal).where(Renewal.student_id==s.id).order_by(Renewal.requestTime.desc())).all()
  leg=int(s.legacyClasses or 0)
@@ -246,6 +249,12 @@ def public(db,s):
  data={k:getattr(s,k) for k in ['id','name','number','campus','parentName','parentPhone','studentType','planType','purchaseDate','expiryDate','totalClasses','remainingClasses','totalLeaves','remainingLeaves']}
  data['legacyClasses']=leg
  data['planRemainingClasses']=plan_rem
+ if viewer and viewer.role in ('admin','superadmin'):
+  acc=parent_acc if parent_acc is not None else find_parent_account(db,s)
+  data['parentActive']=bool(acc and acc.active)
+  data['parentHasAccount']=bool(acc)
+  if viewer.role=='superadmin':
+   data['parentPassword']=(acc.password_plain if acc and acc.password_plain else '')
  return {**data,'equipment':eq,'attendanceHistory':[{k:getattr(x,k) for k in ['id','date','campus','status','note','deductedFrom']} for x in a],'renewalRequests':[{k:getattr(x,k) for k in ['id','planType','bankLast5','requestTime','status','confirmTime','prevExpiryDate','newExpiryDate']} for x in r]}
 
 @asynccontextmanager
@@ -299,11 +308,15 @@ class Login(BaseModel):username:str;password:str
 def login(p:Login,response:Response,db=Depends(dbdep)):
  raw_u=clean_text(p.username)
  phone_u=normalize_phone(raw_u)
- u=db.scalars(select(User).where(User.username==raw_u,User.active==True)).first()
+ u=db.scalars(select(User).where(User.username==raw_u)).first()
  if not u and phone_u and phone_u!=raw_u:
-  u=db.scalars(select(User).where(User.username==phone_u,User.active==True)).first()
+  u=db.scalars(select(User).where(User.username==phone_u)).first()
+ if not u:
+  raise HTTPException(401,'帳號或密碼錯誤')
+ if not u.active:
+  raise HTTPException(403,'此帳號目前為「停用」狀態，請聯繫超級管理員啟用後再登入')
  try:
-  if not u or not ph.verify(u.password_hash,p.password):raise ValueError()
+  if not ph.verify(u.password_hash,p.password):raise ValueError()
  except (ValueError,VerificationError):raise HTTPException(401,'帳號或密碼錯誤')
  t=secrets.token_urlsafe(40);db.add(SessionToken(token_hash=digest(t),user_id=u.id,expires=now()+timedelta(hours=12)));db.commit();response.set_cookie('magic_session',t,httponly=True,secure=os.getenv('COOKIE_SECURE','1')=='1',samesite='lax',max_age=43200);return {'role':u.role,'name':u.name,'username':u.username,'campuses':user_campuses(u)}
 
@@ -741,10 +754,19 @@ def delete_announcement(aid:str,db=Depends(dbdep),u=Depends(auth)):
 @app.get('/api/students')
 def students(db=Depends(dbdep),u=Depends(auth)):
  if u.role=='parent':
-  return [public(db,s) for s in parent_students(db,u)]
+  return [public(db,s,viewer=u) for s in parent_students(db,u)]
  q=select(Student).order_by(Student.campus,Student.number)
  if u.role=='admin':q=q.where(Student.campus.in_(user_campuses(u)))
- return [public(db,s) for s in db.scalars(q)]
+ st_list=db.scalars(q).all()
+ parent_users=db.scalars(select(User).where(User.role=='parent')).all()
+ by_phone={normalize_phone(x.username) or clean_text(x.username):x for x in parent_users if x.username}
+ by_sid={x.student_id:x for x in parent_users if x.student_id}
+ res=[]
+ for s in st_list:
+  ph_key=normalize_phone(s.parentPhone) or clean_text(s.parentPhone)
+  acc=by_phone.get(ph_key) or by_sid.get(s.id)
+  res.append(public(db,s,viewer=u,parent_acc=acc))
+ return res
 
 class StudentIn(BaseModel):
  name:str
@@ -770,10 +792,9 @@ def addstudent(p:StudentIn,db=Depends(dbdep),u=Depends(auth)):
  existing_user=db.scalars(select(User).where(User.username==phone)).first()
  if existing_user and existing_user.role!='parent':
   raise HTTPException(409,'此手機號碼已被系統管理員帳號使用')
- if not existing_user:
-  pwcheck(p.password or '')
- elif p.password:
-  pwcheck(p.password)
+ raw_pwd=(p.password or '').strip()
+ if raw_pwd:
+  pwcheck(raw_pwd)
  try:
   purchase_dt=parse_iso_date(p.purchaseDate)
  except (ValueError,TypeError):
@@ -799,8 +820,16 @@ def addstudent(p:StudentIn,db=Depends(dbdep),u=Depends(auth)):
  s=Student(name=clean_text(p.name),number=clean_text(p.number),campus=p.campus,parentName=clean_text(p.parentName),parentPhone=phone,studentType=p.studentType,planType=p.planType,purchaseDate=purchase_dt,expiryDate=exp_dt,totalClasses=tot_c,remainingClasses=rem_c,legacyClasses=leg,totalLeaves=tot_l,remainingLeaves=rem_l,equipment={k:{'size':clean_text((p.equipment or {}).get(k,{}).get('size',''))[:30],'issued':False,'date':''} for k in eqdefault()})
  db.add(s);db.flush()
  if not existing_user:
-  db.add(User(username=phone,name=clean_text(p.parentName) or clean_text(p.name),role='parent',password_hash=ph.hash(p.password),password_plain='',student_id=s.id))
+  init_pwd=raw_pwd or DEFAULT_PARENT_PASSWORD
+  init_hash=ph.hash(raw_pwd) if raw_pwd else DEFAULT_PARENT_HASH
+  db.add(User(username=phone,name=clean_text(p.parentName) or clean_text(p.name),role='parent',active=True,password_hash=init_hash,password_plain=init_pwd,student_id=s.id))
  else:
+  if raw_pwd:
+   existing_user.password_hash=ph.hash(raw_pwd)
+   existing_user.password_plain=raw_pwd
+  elif not existing_user.password_plain:
+   existing_user.password_hash=DEFAULT_PARENT_HASH
+   existing_user.password_plain=DEFAULT_PARENT_PASSWORD
   if not existing_user.student_id:
    existing_user.student_id=s.id
   if clean_text(p.parentName) and not existing_user.name:
@@ -887,8 +916,8 @@ def edit_student(sid:str,p:StudentEditIn,db=Depends(dbdep),u=Depends(auth)):
     db.add(User(
      username=new_phone,
      name=new_parent_name or new_name,
-     password_hash=ph.hash(secrets.token_urlsafe(32)),
-     password_plain='',
+     password_hash=DEFAULT_PARENT_HASH,
+     password_plain=DEFAULT_PARENT_PASSWORD,
      role='parent',
      active=False,
      student_id=st.id
@@ -928,17 +957,23 @@ def student_account(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'admin','superadmin')
  st=student(db,sid,u=u)
  account=find_parent_account(db,st)
- return {'username':account.username if account else st.parentPhone,'active':bool(account and account.active),'hasAccount':bool(account)}
+ return {'username':account.username if account else st.parentPhone,'active':bool(account and account.active),'hasAccount':bool(account),'password':(account.password_plain if account and u.role=='superadmin' else '')}
 
 class ResetStudentPassword(BaseModel):newPassword:str
 @app.post('/api/students/{sid}/reset-password')
 def reset_student_password(sid:str,p:ResetStudentPassword,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin');pwcheck(p.newPassword)
  st=student(db,sid,True)
+ phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
  account=find_parent_account(db,st)
- if not account:raise HTTPException(404,'此學員尚無家長登入帳號')
- account.password_hash=ph.hash(p.newPassword)
- for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
+ if not account:
+  if not phone:raise HTTPException(400,'此學員缺少家長手機號碼')
+  account=User(username=phone,name=st.parentName or st.name,password_hash=ph.hash(p.newPassword),password_plain=p.newPassword,role='parent',active=True,student_id=st.id)
+  db.add(account)
+ else:
+  account.password_hash=ph.hash(p.newPassword)
+  account.password_plain=p.newPassword
+  for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
  log(db,u,'reset_parent_password',sid)
  db.commit();return {'ok':True}
 
@@ -1061,14 +1096,14 @@ def password(p:PasswordIn,db=Depends(dbdep),u=Depends(auth)):
  try:ph.verify(u.password_hash,p.oldPassword)
  except VerificationError:raise HTTPException(400,'舊密碼錯誤')
  u.password_hash=ph.hash(p.newPassword)
- if u.role=='admin':u.password_plain=p.newPassword
+ if u.role in ('admin','parent'):u.password_plain=p.newPassword
  log(db,u,'change_password');db.commit();return {'ok':True}
 
 class AdminIn(BaseModel):username:str;name:str;password:str;campuses:list[str]=list(ALL_CAMPUSES)
 @app.get('/api/admins')
 def admins(db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin')
- return [{'id':x.id,'username':x.username,'name':x.name,'password':x.password_plain or '','campuses':normalize_campuses(x.campuses),'active':x.active} for x in db.scalars(select(User).where(User.role=='admin'))]
+ return [{'id':x.id,'username':x.username,'name':x.name,'password':x.password_plain or '','campuses':normalize_campuses(x.campuses),'active':bool(x.active)} for x in db.scalars(select(User).where(User.role=='admin'))]
 
 @app.post('/api/admins')
 def addadmin(p:AdminIn,db=Depends(dbdep),u=Depends(auth)):
@@ -1084,8 +1119,8 @@ def addadmin(p:AdminIn,db=Depends(dbdep),u=Depends(auth)):
 class AdminUpdate(BaseModel):campuses:list[str]|None=None;newPassword:str|None=None
 @app.patch('/api/admins/{aid}')
 def update_admin(aid:str,p:AdminUpdate,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'superadmin');a=db.get(User,aid)
- if not a or a.role!='admin':raise HTTPException(404,'帳號不存在')
+ roles(u,'superadmin');a=db.scalars(select(User).where(User.id==aid,User.role=='admin')).first()
+ if not a:raise HTTPException(404,'帳號不存在')
  details=[]
  if p.campuses is not None:
   valid_campuses=[c for c in ALL_CAMPUSES if c in p.campuses]
@@ -1102,14 +1137,17 @@ def update_admin(aid:str,p:AdminUpdate,db=Depends(dbdep),u=Depends(auth)):
 
 @app.patch('/api/admins/{aid}/toggle')
 def toggle(aid:str,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'superadmin');a=db.get(User,aid)
- if not a or a.role!='admin':raise HTTPException(404,'帳號不存在')
- a.active=not a.active;log(db,u,'toggle_admin',detail=a.username);db.commit();return {'ok':True}
+ roles(u,'superadmin');a=db.scalars(select(User).where(User.id==aid,User.role=='admin')).first()
+ if not a:raise HTTPException(404,'帳號不存在')
+ a.active=not bool(a.active)
+ if not a.active:
+  for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==a.id)).all():db.delete(sess)
+ log(db,u,'toggle_admin',detail=f'{a.username} -> active={a.active}');db.commit();return {'ok':True,'active':a.active}
 
 @app.delete('/api/admins/{aid}')
 def delete_admin(aid:str,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'superadmin');a=db.get(User,aid)
- if not a or a.role!='admin':raise HTTPException(404,'帳號不存在')
+ roles(u,'superadmin');a=db.scalars(select(User).where(User.id==aid,User.role=='admin')).first()
+ if not a:raise HTTPException(404,'帳號不存在')
  for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==a.id)).all():db.delete(sess)
  log(db,u,'delete_admin',detail=f'{a.username} ({a.name})')
  db.delete(a);db.commit();return {'ok':True}
@@ -1172,7 +1210,7 @@ def import_template(u=Depends(auth)):
  sh2.append(['家長電話：整欄已設定為純文字格式（@），直接輸入 0912345678 即可保留開頭的 0。'])
  sh2.append(['同家長多位學員：若同一位家長有多位小朋友，家長電話填寫相同號碼即可，系統會自動歸納在同一個家長帳號下。'])
  sh2.append(['重複匯入更新：若系統內已存在相同「家長手機＋學員姓名」的學員，匯入時會自動覆寫更新該學員資料（並保留原本已領取的裝備紀錄）。'])
- sh2.append(['不含密碼：新建的家長帳號預設停用，需由超級管理員重設密碼並啟用（若歸入既有已啟用家長，則沿用原帳號與密碼）。'])
+ sh2.append([f'家長帳號預設密碼：統一預設為 {DEFAULT_PARENT_PASSWORD}（帳號為家長手機號碼），新建帳號預設停用，可由超級管理員一鍵啟用。'])
  sh2.append(['方案 A：11 堂/4 個月/4 次請假；方案 B：12 堂/6 個月/8 次請假。'])
  b=io.BytesIO();w.save(b);b.seek(0)
  return StreamingResponse(b,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="magic_students_import_template.xlsx"'})
@@ -1397,12 +1435,15 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
 
    parent_u=user_cache.get(phone) or db.scalars(select(User).where(User.username==phone)).first()
    if not parent_u:
-    parent_u=User(username=phone,name=valid_parent_name or item['parentName'] or item['name'],password_hash=ph.hash(secrets.token_urlsafe(32)),password_plain='',role='parent',active=False,student_id=st.id)
+    parent_u=User(username=phone,name=valid_parent_name or item['parentName'] or item['name'],password_hash=DEFAULT_PARENT_HASH,password_plain=DEFAULT_PARENT_PASSWORD,role='parent',active=False,student_id=st.id)
     db.add(parent_u);db.flush()
     user_cache[phone]=parent_u
     new_parent_count+=1
    else:
     user_cache[phone]=parent_u
+    if not parent_u.password_plain:
+     parent_u.password_hash=DEFAULT_PARENT_HASH
+     parent_u.password_plain=DEFAULT_PARENT_PASSWORD
     if not parent_u.student_id:
      parent_u.student_id=st.id
     if valid_parent_name and (not parent_u.name or parent_u.name=='未知'):
@@ -1423,7 +1464,7 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
   summary_parts.append(f'自動覆寫更新 {updated_student_count} 位')
  if grouped_count:
   summary_parts.append(f'其中 {grouped_count} 位新學員自動歸入同家長帳號')
- parent_note=f'；新建 {new_parent_count} 組家長帳號（預設停用，請由超級管理員設定密碼並啟用）' if new_parent_count else ''
+ parent_note=f'；新建 {new_parent_count} 組家長帳號（預設密碼 {DEFAULT_PARENT_PASSWORD}，預設停用，請由超級管理員點擊「啟用家長帳號」）' if new_parent_count else ''
  return {
   'ok':True,
   'imported':len(prepared),
@@ -1436,6 +1477,37 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
 def activate_parent(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin')
  st=student(db,sid,True)
+ phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
  account=find_parent_account(db,st)
- if not account:raise HTTPException(404,'找不到家長帳號')
- account.active=True;log(db,u,'activate_parent',sid);db.commit();return {'ok':True}
+ if not account:
+  if not phone:raise HTTPException(400,'此學員缺少家長手機號碼，無法建立帳號')
+  account=User(username=phone,name=st.parentName or st.name,password_hash=DEFAULT_PARENT_HASH,password_plain=DEFAULT_PARENT_PASSWORD,role='parent',active=True,student_id=st.id)
+  db.add(account)
+ else:
+  if not account.password_plain:
+   account.password_hash=DEFAULT_PARENT_HASH
+   account.password_plain=DEFAULT_PARENT_PASSWORD
+  account.active=True
+ log(db,u,'activate_parent',sid,phone);db.commit();return {'ok':True,'active':True}
+
+@app.patch('/api/students/{sid}/toggle-parent')
+def toggle_parent(sid:str,db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'superadmin')
+ st=student(db,sid,True)
+ phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
+ account=find_parent_account(db,st)
+ if not account:
+  if not phone:raise HTTPException(400,'此學員缺少家長手機號碼，無法建立帳號')
+  account=User(username=phone,name=st.parentName or st.name,password_hash=DEFAULT_PARENT_HASH,password_plain=DEFAULT_PARENT_PASSWORD,role='parent',active=True,student_id=st.id)
+  db.add(account)
+  new_state=True
+ else:
+  new_state=not bool(account.active)
+  account.active=new_state
+  if new_state and not account.password_plain:
+   account.password_hash=DEFAULT_PARENT_HASH
+   account.password_plain=DEFAULT_PARENT_PASSWORD
+  if not new_state:
+   for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
+ log(db,u,'toggle_parent',sid,f'{phone} -> active={new_state}')
+ db.commit();return {'ok':True,'active':new_state}
