@@ -158,10 +158,27 @@ def auth(request:Request,db=Depends(dbdep)):
  if not u or not u.active:raise HTTPException(401,'帳號已停用')
  return u
 
+def parent_students(db,u)->list[Student]:
+ phone=normalize_phone(u.username) or clean_text(u.username)
+ sts=db.scalars(select(Student).where(Student.parentPhone==phone).order_by(Student.campus,Student.number,Student.name)).all()
+ if not sts and u.student_id:
+  fallback=db.get(Student,u.student_id)
+  if fallback:sts=[fallback]
+ return sts
+
+def find_parent_account(db,st:Student)->User|None:
+ phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
+ acc=db.scalar(select(User).where(User.username==phone,User.role=='parent')) if phone else None
+ if not acc:
+  acc=db.scalar(select(User).where(User.student_id==st.id,User.role=='parent'))
+ return acc
+
 def roles(u,*allowed):
  if u.role not in allowed:raise HTTPException(403,'權限不足')
-def own(u,sid):
- if u.role=='parent' and u.student_id!=sid:raise HTTPException(403,'無權讀取')
+def own(db,u,sid):
+ if u.role=='parent':
+  allowed_ids={s.id for s in parent_students(db,u)}
+  if sid not in allowed_ids:raise HTTPException(403,'無權讀取')
 def log(db,u,action,sid='',detail=''):db.add(Audit(actor=u.username,action=action,student_id=sid,detail=detail))
 def eqdefault():return {k:{'size':'','issued':False,'date':''} for k in ['jersey','pants','practiceShirt','hat','belt','towel']}
 
@@ -324,9 +341,11 @@ def serialize_course_session(db,cs:CourseSession,u):
    'attendanceStatus':att.status if att else ''
   })
  booked_list.sort(key=lambda x:(x['campus'],x['number'],x['studentName']))
- my_booked=False
- if u.role=='parent' and u.student_id:
-  my_booked=any(b.student_id==u.student_id for b in bookings)
+ my_booked_ids=[]
+ if u.role=='parent':
+  p_ids={s.id for s in parent_students(db,u)}
+  my_booked_ids=[b.student_id for b in bookings if b.student_id in p_ids]
+ my_booked=len(my_booked_ids)>0
  return {
   'id':cs.id,
   'date':cs.date,
@@ -341,6 +360,7 @@ def serialize_course_session(db,cs:CourseSession,u):
   'createdAt':cs.createdAt or '',
   'bookedCount':len(bookings),
   'myBooked':my_booked,
+  'myBookedStudentIds':my_booked_ids,
   'bookedStudents':booked_list if u.role!='parent' else []
  }
 
@@ -351,10 +371,9 @@ def list_course_sessions(db=Depends(dbdep),u=Depends(auth)):
  if u.role=='parent':
   if not enabled:
    return {'enabled':False,'sessions':[]}
-  st=db.get(Student,u.student_id)
-  sc=st.campus if st else ''
+  my_campuses={s.campus for s in parent_students(db,u)}
   today_s=tw_today()
-  rows=[r for r in rows if (r.campus in ('ALL',sc)) and r.date>=today_s]
+  rows=[r for r in rows if (r.campus=='ALL' or r.campus in my_campuses) and r.date>=today_s]
   rows.sort(key=lambda r:(r.date,r.timeSlot or ''))
  elif u.role=='admin':
   ac=user_campuses(u)
@@ -512,8 +531,11 @@ def admin_remove_booking(csid:str,sid:str,db=Depends(dbdep),u=Depends(auth)):
  db.commit()
  return {'ok':True}
 
+class ParentBookIn(BaseModel):
+ studentId:str|None=None
+
 @app.post('/api/course-sessions/{csid}/book')
-def book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+def book_course_session(csid:str,p:ParentBookIn|None=None,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'parent')
  if not get_booking_enabled(db):
   raise HTTPException(403,'目前尚未開放線上預約上課功能')
@@ -521,12 +543,16 @@ def book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
  if not cs:raise HTTPException(404,'找不到該課程場次')
  if not cs.isOpen:raise HTTPException(409,'此場次已關閉報名')
  if cs.date<tw_today():raise HTTPException(400,'無法預約已過去的日期')
- st=db.get(Student,u.student_id)
- if not st:raise HTTPException(404,'找不到學員資料')
+ my_sts=parent_students(db,u)
+ if not my_sts:raise HTTPException(404,'找不到學員資料')
+ target_sid=(p.studentId if p and p.studentId else (my_sts[0].id if len(my_sts)==1 else ''))
+ if not target_sid:raise HTTPException(400,'請選擇要預約上課的學員')
+ st=next((x for x in my_sts if x.id==target_sid),None)
+ if not st:raise HTTPException(403,'無權為此學員預約')
  if cs.campus not in ('ALL',st.campus):
-  raise HTTPException(403,'此場次不開放給您所屬分館')
+  raise HTTPException(403,'此場次不開放給該學員所屬分館')
  existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
- if existing:raise HTTPException(409,'您已預約此場次')
+ if existing:raise HTTPException(409,f'「{st.name}」已預約此場次')
  current_count=len(db.scalars(select(CourseBooking).where(CourseBooking.session_id==csid)).all())
  if int(cs.maxStudents or 0)>0 and current_count>=int(cs.maxStudents):
   raise HTTPException(409,'此場次預約人數已額滿')
@@ -536,16 +562,22 @@ def book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
  return {'ok':True}
 
 @app.delete('/api/course-sessions/{csid}/book')
-def cancel_book_course_session(csid:str,db=Depends(dbdep),u=Depends(auth)):
+def cancel_book_course_session(csid:str,studentId:str|None=None,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'parent')
  cs=db.get(CourseSession,csid)
  if not cs:raise HTTPException(404,'找不到該課程場次')
- st=db.get(Student,u.student_id)
- if not st:raise HTTPException(404,'找不到學員資料')
+ my_sts=parent_students(db,u)
+ if not my_sts:raise HTTPException(404,'找不到學員資料')
+ if studentId:
+  st=next((x for x in my_sts if x.id==studentId),None)
+  if not st:raise HTTPException(403,'無權操作此學員')
+  existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
+ else:
+  existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id.in_([x.id for x in my_sts])))
+  st=next((x for x in my_sts if existing and x.id==existing.student_id),None)
+ if not existing or not st:raise HTTPException(404,'尚未預約此場次')
  if db.scalar(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)):
-  raise HTTPException(409,'當日教練已完成點名，無法直接取消預約，請聯繫教練')
- existing=db.scalar(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id))
- if not existing:raise HTTPException(404,'尚未預約此場次')
+  raise HTTPException(409,f'「{st.name}」當日教練已完成點名，無法直接取消預約，請聯繫教練')
  db.delete(existing)
  log(db,u,'cancel_book_course_session',st.id,f'{cs.date} {cs.title}')
  db.commit()
@@ -573,9 +605,8 @@ def validate_announcement_scope(u,campus_raw:str,audience_raw:str):
 def list_announcements(db=Depends(dbdep),u=Depends(auth)):
  rows=db.scalars(select(Announcement).order_by(Announcement.pinned.desc(),Announcement.createdAt.desc())).all()
  if u.role=='parent':
-  st=db.get(Student,u.student_id)
-  sc=st.campus if st else ''
-  rows=[r for r in rows if (r.campus in ('ALL',sc)) and ((r.audience or 'all') in ('student','all'))]
+  my_campuses={s.campus for s in parent_students(db,u)}
+  rows=[r for r in rows if (r.campus=='ALL' or r.campus in my_campuses) and ((r.audience or 'all') in ('student','all'))]
  elif u.role=='admin':
   ac=user_campuses(u)
   rows=[r for r in rows if r.campus in ('ALL',*ac)]
@@ -663,9 +694,10 @@ def delete_announcement(aid:str,db=Depends(dbdep),u=Depends(auth)):
 
 @app.get('/api/students')
 def students(db=Depends(dbdep),u=Depends(auth)):
+ if u.role=='parent':
+  return [public(db,s) for s in parent_students(db,u)]
  q=select(Student).order_by(Student.campus,Student.number)
- if u.role=='parent':q=q.where(Student.id==u.student_id)
- elif u.role=='admin':q=q.where(Student.campus.in_(user_campuses(u)))
+ if u.role=='admin':q=q.where(Student.campus.in_(user_campuses(u)))
  return [public(db,s) for s in db.scalars(q)]
 
 class StudentIn(BaseModel):
@@ -674,7 +706,7 @@ class StudentIn(BaseModel):
  campus:str='仁德學院'
  parentName:str=''
  parentPhone:str
- password:str
+ password:str=''
  studentType:str='新生'
  planType:str='A'
  purchaseDate:str
@@ -684,12 +716,18 @@ class StudentIn(BaseModel):
 
 @app.post('/api/students')
 def addstudent(p:StudentIn,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'admin','superadmin');pwcheck(p.password)
+ roles(u,'admin','superadmin')
  check_campus_access(u,p.campus)
  phone=normalize_phone(p.parentPhone)
  if not clean_text(p.name) or not re.fullmatch(r'09\d{8}',phone):raise HTTPException(400,'請填寫學員姓名與正確家長手機（09 開頭 10 碼）')
  if p.planType not in ('A','B'):raise HTTPException(400,'方案錯誤')
- if db.scalar(select(User).where(User.username==phone)):raise HTTPException(409,'家長帳號已存在，暫不支援共用手機多位學員')
+ existing_user=db.scalar(select(User).where(User.username==phone))
+ if existing_user and existing_user.role!='parent':
+  raise HTTPException(409,'此手機號碼已被系統管理員帳號使用')
+ if not existing_user:
+  pwcheck(p.password or '')
+ elif p.password:
+  pwcheck(p.password)
  try:
   purchase_dt=parse_iso_date(p.purchaseDate)
  except (ValueError,TypeError):
@@ -713,13 +751,21 @@ def addstudent(p:StudentIn,db=Depends(dbdep),u=Depends(auth)):
   tot_l=l
   rem_l=l
  s=Student(name=clean_text(p.name),number=clean_text(p.number),campus=p.campus,parentName=clean_text(p.parentName),parentPhone=phone,studentType=p.studentType,planType=p.planType,purchaseDate=purchase_dt,expiryDate=exp_dt,totalClasses=tot_c,remainingClasses=rem_c,legacyClasses=leg,totalLeaves=tot_l,remainingLeaves=rem_l,equipment={k:{'size':clean_text((p.equipment or {}).get(k,{}).get('size',''))[:30],'issued':False,'date':''} for k in eqdefault()})
- db.add(s);db.flush();db.add(User(username=phone,name=clean_text(p.parentName) or clean_text(p.name),role='parent',password_hash=ph.hash(p.password),password_plain='',student_id=s.id));log(db,u,'add_student',s.id);db.commit();return {'id':s.id}
+ db.add(s);db.flush()
+ if not existing_user:
+  db.add(User(username=phone,name=clean_text(p.parentName) or clean_text(p.name),role='parent',password_hash=ph.hash(p.password),password_plain='',student_id=s.id))
+ else:
+  if not existing_user.student_id:
+   existing_user.student_id=s.id
+  if clean_text(p.parentName) and not existing_user.name:
+   existing_user.name=clean_text(p.parentName)
+ log(db,u,'add_student',s.id,f'parent_grouped={bool(existing_user)}');db.commit();return {'id':s.id,'grouped':bool(existing_user)}
 
 @app.get('/api/students/{sid}/account')
 def student_account(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'admin','superadmin')
  st=student(db,sid,u=u)
- account=db.scalar(select(User).where(User.student_id==st.id,User.role=='parent'))
+ account=find_parent_account(db,st)
  return {'username':account.username if account else st.parentPhone,'active':bool(account and account.active),'hasAccount':bool(account)}
 
 class ResetStudentPassword(BaseModel):newPassword:str
@@ -727,7 +773,7 @@ class ResetStudentPassword(BaseModel):newPassword:str
 def reset_student_password(sid:str,p:ResetStudentPassword,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin');pwcheck(p.newPassword)
  st=student(db,sid,True)
- account=db.scalar(select(User).where(User.student_id==st.id,User.role=='parent'))
+ account=find_parent_account(db,st)
  if not account:raise HTTPException(404,'此學員尚無家長登入帳號')
  account.password_hash=ph.hash(p.newPassword)
  for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
@@ -738,10 +784,18 @@ def reset_student_password(sid:str,p:ResetStudentPassword,db=Depends(dbdep),u=De
 def delete_student(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin')
  st=student(db,sid,True)
- accounts=db.scalars(select(User).where(User.student_id==sid)).all()
- for account in accounts:
-  for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
-  db.delete(account)
+ phone=normalize_phone(st.parentPhone) or clean_text(st.parentPhone)
+ siblings=db.scalars(select(Student).where(Student.parentPhone==phone,Student.id!=sid)).all() if phone else []
+ if siblings:
+  # 同一家長名下還有其他小朋友：保留家長帳號，僅更新預設 student_id 指向其他兄弟姊妹
+  account=find_parent_account(db,st)
+  if account and account.student_id==sid:
+   account.student_id=siblings[0].id
+ else:
+  accounts=db.scalars(select(User).where((User.student_id==sid) | ((User.username==phone) & (User.role=='parent')))).all() if phone else db.scalars(select(User).where(User.student_id==sid)).all()
+  for account in accounts:
+   for sess in db.scalars(select(SessionToken).where(SessionToken.user_id==account.id)).all():db.delete(sess)
+   db.delete(account)
  for model in (Attendance,Renewal,CourseBooking):
   for record in db.scalars(select(model).where(model.student_id==sid)).all():db.delete(record)
  log(db,u,'delete_student',sid,st.name)
@@ -813,7 +867,7 @@ def balance(sid:str,p:Balance,db=Depends(dbdep),u=Depends(auth)):
 class RenewalIn(BaseModel):planType:str;bankLast5:str
 @app.post('/api/students/{sid}/renewals')
 def renewal(sid:str,p:RenewalIn,db=Depends(dbdep),u=Depends(auth)):
- own(u,sid)
+ own(db,u,sid)
  if p.planType not in ('A','B') or not re.fullmatch('[0-9]{5}',p.bankLast5):raise HTTPException(400,'輸入不正確')
  s=student(db,sid,True)
  if db.scalar(select(Renewal).where(Renewal.student_id==sid,Renewal.status=='pending')):raise HTTPException(409,'已有待審核續約')
@@ -955,8 +1009,8 @@ def import_template(u=Depends(auth)):
  sh2.append(['新舊生為「新生」時：原本剩餘堂數請留空，系統自動依購買生效日與方案計算堂數與到期日。'])
  sh2.append(['新舊生為「舊生」時：請填入「原本剩餘堂數」（數字），舊生原本堂數不計算到期日；後續新購方案時才開始計算到期日，且上課優先扣除原本剩餘堂數。'])
  sh2.append(['家長電話：整欄已設定為純文字格式（@），直接輸入 0912345678 即可保留開頭的 0。'])
- sh2.append(['不含密碼：匯入的家長帳號預設停用，需由超級管理員重設密碼並啟用。'])
- sh2.append(['同一檔案內或資料庫中家長電話重複，整批拒絕，不會寫入部分資料。'])
+ sh2.append(['同家長多位學員：若同一位家長有多位小朋友，家長電話填寫相同號碼即可，系統會自動歸納在同一個家長帳號下。'])
+ sh2.append(['不含密碼：新建的家長帳號預設停用，需由超級管理員重設密碼並啟用（若歸入既有已啟用家長，則沿用原帳號與密碼）。'])
  sh2.append(['方案 A：11 堂/4 個月/4 次請假；方案 B：12 堂/6 個月/8 次請假。'])
  b=io.BytesIO();w.save(b);b.seek(0)
  return StreamingResponse(b,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="magic_students_import_template.xlsx"'})
@@ -977,7 +1031,7 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
   missing=[h for h in REQUIRED_IMPORT_HEADERS if h not in header]
   if missing:raise HTTPException(400,'缺少欄位：'+', '.join(missing))
   idx={h:header.index(h) for h in header if h}
-  prepared=[];errors=[];seen=set()
+  prepared=[];errors=[];seen_student_keys=set()
   for excel_row,values in enumerate(rows,2):
    if excel_row>502:raise HTTPException(400,'單次最多匯入 500 位學員')
    if not any(v is not None and clean_text(v) for v in values):continue
@@ -999,7 +1053,8 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
    if campus not in ALL_CAMPUSES or plan not in ('A','B'):errors.append(f'第 {excel_row} 列：場域或方案錯誤');continue
    if campus not in allowed_campuses:errors.append(f'第 {excel_row} 列：您無權匯入「{campus}」學員');continue
    if stype not in ('新生','舊生'):errors.append(f'第 {excel_row} 列：新舊生請填「新生」或「舊生」');continue
-   if phone in seen:errors.append(f'第 {excel_row} 列：檔案內家長手機重複');continue
+   stu_key=(phone,name)
+   if stu_key in seen_student_keys:errors.append(f'第 {excel_row} 列：檔案內同一家長已有重複學員「{name}」');continue
 
    c,l,m=(11,4,4) if plan=='A' else (12,8,6)
    raw_leg=val('原本剩餘堂數') or val('原本堂數')
@@ -1020,7 +1075,7 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
     rem_c=c
     exp_dt=month(start,m)
 
-   seen.add(phone)
+   seen_student_keys.add(stu_key)
    prepared.append(dict(name=name,number=val('背號'),campus=campus,parentName=val('家長姓名'),parentPhone=phone,studentType=stype,planType=plan,purchaseDate=start,expiryDate=exp_dt,totalClasses=tot_c,remainingClasses=rem_c,legacyClasses=leg,totalLeaves=l,remainingLeaves=l,jersey=val('制服尺寸'),pants=val('球褲尺寸'),practiceShirt=val('練習衣尺寸')))
   w.close()
  except HTTPException:raise
@@ -1028,23 +1083,44 @@ async def import_students_excel(request:Request,db=Depends(dbdep),u=Depends(auth
  if not prepared and not errors:raise HTTPException(400,'Excel 沒有學員資料')
  if errors:raise HTTPException(400,'；'.join(errors[:12]))
  for item in prepared:
-  if db.scalar(select(User.id).where(User.username==item['parentPhone'])) or db.scalar(select(Student.id).where(Student.parentPhone==item['parentPhone'])):
-   errors.append(item['name']+'：家長手機已存在 '+item['parentPhone'][-4:])
+  existing_u=db.scalar(select(User).where(User.username==item['parentPhone']))
+  if existing_u and existing_u.role!='parent':
+   errors.append(item['name']+'：手機號碼 '+item['parentPhone']+' 已被管理員帳號使用')
+  if db.scalar(select(Student.id).where(Student.parentPhone==item['parentPhone'],Student.name==item['name'])):
+   errors.append(item['name']+'：該家長名下已存在同名學員')
  if errors:raise HTTPException(409,'；'.join(errors[:12])+'。本次未匯入任何資料')
+
+ user_cache:dict[str,User]={}
+ new_parent_count=0
+ grouped_count=0
  for item in prepared:
   eq=eqdefault()
   for k in ('jersey','pants','practiceShirt'):eq[k]['size']=item[k]
   st=Student(name=item['name'],number=item['number'],campus=item['campus'],parentName=item['parentName'],parentPhone=item['parentPhone'],studentType=item['studentType'],planType=item['planType'],purchaseDate=item['purchaseDate'],expiryDate=item['expiryDate'],totalClasses=item['totalClasses'],remainingClasses=item['remainingClasses'],legacyClasses=item['legacyClasses'],totalLeaves=item['totalLeaves'],remainingLeaves=item['remainingLeaves'],equipment=eq)
   db.add(st);db.flush()
-  db.add(User(username=item['parentPhone'],name=item['parentName'] or item['name'],password_hash=ph.hash(secrets.token_urlsafe(32)),password_plain='',role='parent',active=False,student_id=st.id))
-  log(db,u,'excel_import_student',st.id)
+  phone=item['parentPhone']
+  parent_u=user_cache.get(phone) or db.scalar(select(User).where(User.username==phone))
+  if not parent_u:
+   parent_u=User(username=phone,name=item['parentName'] or item['name'],password_hash=ph.hash(secrets.token_urlsafe(32)),password_plain='',role='parent',active=False,student_id=st.id)
+   db.add(parent_u);db.flush()
+   user_cache[phone]=parent_u
+   new_parent_count+=1
+  else:
+   user_cache[phone]=parent_u
+   if not parent_u.student_id:
+    parent_u.student_id=st.id
+   if item['parentName'] and not parent_u.name:
+    parent_u.name=item['parentName']
+   grouped_count+=1
+  log(db,u,'excel_import_student',st.id,f'parent={phone}')
  db.commit()
- return {'ok':True,'imported':len(prepared),'message':f'成功匯入 {len(prepared)} 位學員；家長帳號預設停用，請由超級管理員設定密碼並啟用'}
+ extra=f'（其中 {grouped_count} 位自動歸入同家長帳號）' if grouped_count else ''
+ return {'ok':True,'imported':len(prepared),'message':f'成功匯入 {len(prepared)} 位學員{extra}；新建 {new_parent_count} 組家長帳號（預設停用，請由超級管理員設定密碼並啟用）'}
 
 @app.post('/api/students/{sid}/activate-parent')
 def activate_parent(sid:str,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'superadmin')
  st=student(db,sid,True)
- account=db.scalar(select(User).where(User.student_id==st.id,User.role=='parent'))
+ account=find_parent_account(db,st)
  if not account:raise HTTPException(404,'找不到家長帳號')
  account.active=True;log(db,u,'activate_parent',sid);db.commit();return {'ok':True}
