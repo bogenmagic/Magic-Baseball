@@ -31,6 +31,14 @@ def clean_text(raw)->str:
  if re.fullmatch(r'\d+\.0',s):s=s[:-2]
  return s
 
+def student_number_sort_key(num_raw):
+ s=clean_text(num_raw)
+ if not s:
+  return (2,float('inf'),'')
+ if re.fullmatch(r'\d+(\.\d+)?',s):
+  return (0,float(s),s)
+ return (1,0.0,s)
+
 def normalize_phone(raw)->str:
  s=clean_text(raw)
  if not s:return ''
@@ -209,10 +217,11 @@ def auth(request:Request,db=Depends(dbdep)):
 
 def parent_students(db,u)->list[Student]:
  phone=normalize_phone(u.username) or clean_text(u.username)
- sts=db.scalars(select(Student).where(Student.parentPhone==phone).order_by(Student.campus,Student.number,Student.name)).all()
+ sts=db.scalars(select(Student).where(Student.parentPhone==phone)).all()
  if not sts and u.student_id:
   fallback=db.get(Student,u.student_id)
   if fallback:sts=[fallback]
+ sts.sort(key=lambda s:(student_number_sort_key(s.number),s.campus or '',s.name or ''))
  return sts
 
 def find_parent_account(db,st:Student)->User|None:
@@ -399,7 +408,7 @@ def serialize_course_session(db,cs:CourseSession,u):
    'bookedAt':b.bookedAt or '',
    'attendanceStatus':att.status if att else ''
   })
- booked_list.sort(key=lambda x:(x['campus'],x['number'],x['studentName']))
+ booked_list.sort(key=lambda x:(x['campus'],student_number_sort_key(x['number']),x['studentName']))
  my_booked_ids=[]
  if u.role=='parent':
   p_ids={s.id for s in parent_students(db,u)}
@@ -755,9 +764,10 @@ def delete_announcement(aid:str,db=Depends(dbdep),u=Depends(auth)):
 def students(db=Depends(dbdep),u=Depends(auth)):
  if u.role=='parent':
   return [public(db,s,viewer=u) for s in parent_students(db,u)]
- q=select(Student).order_by(Student.campus,Student.number)
+ q=select(Student)
  if u.role=='admin':q=q.where(Student.campus.in_(user_campuses(u)))
  st_list=db.scalars(q).all()
+ st_list.sort(key=lambda s:(student_number_sort_key(s.number),s.campus or '',s.name or ''))
  parent_users=db.scalars(select(User).where(User.role=='parent')).all()
  by_phone={normalize_phone(x.username) or clean_text(x.username):x for x in parent_users if x.username}
  by_sid={x.student_id:x for x in parent_users if x.student_id}
@@ -1164,10 +1174,12 @@ def export(db=Depends(dbdep),u=Depends(auth)):
   if name=='學員名冊':
    sh.column_dimensions['F'].number_format='@'
    sh.column_dimensions['F'].width=16
-  rows_iter=db.scalars(select(model))
+  rows_list=list(db.scalars(select(model)))
+  if name=='學員名冊':
+   rows_list=[x for x in rows_list if x.campus in allowed_campuses]
+   rows_list.sort(key=lambda s:(s.campus or '',student_number_sort_key(s.number),s.name or ''))
   idx=2
-  for x in rows_iter:
-   if name=='學員名冊' and x.campus not in allowed_campuses:continue
+  for x in rows_list:
    if name!='學員名冊' and x.student_id not in allowed_sids:continue
    row_vals=[getattr(x,k) for k in fields]
    if name=='學員名冊':
@@ -1180,7 +1192,9 @@ def export(db=Depends(dbdep),u=Depends(auth)):
     cell.number_format='@'
    idx+=1
  sh=w.create_sheet('裝備領用');sh.append(['學員ID','項目','尺寸','已領取','日期'])
- for s in db.scalars(select(Student).where(Student.campus.in_(allowed_campuses))):
+ eq_students=list(db.scalars(select(Student).where(Student.campus.in_(allowed_campuses))))
+ eq_students.sort(key=lambda s:(s.campus or '',student_number_sort_key(s.number),s.name or ''))
+ for s in eq_students:
   for k,v in (s.equipment or {}).items():sh.append([s.id,k,v.get('size',''),v.get('issued',False),v.get('date','')])
  b=io.BytesIO();w.save(b);b.seek(0);return StreamingResponse(b,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="magic_baseball.xlsx"'})
 
