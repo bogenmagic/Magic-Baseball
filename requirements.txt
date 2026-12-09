@@ -4,3 +4,4 @@ sqlalchemy
 psycopg[binary]
 argon2-cffi
 openpyxl
+python-multipart
