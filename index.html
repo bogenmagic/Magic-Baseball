@@ -8,7 +8,6 @@ async function api(path,method='GET',body){let r=await fetch('/api'+path,{method
 function compareJerseyNumber(aNum, bNum, dir = 'asc') {
   const sa = String(aNum ?? '').trim();
   const sb = String(bNum ?? '').trim();
-  // 無背號者一律排在最後面
   if (!sa && !sb) return 0;
   if (!sa) return 1;
   if (!sb) return -1;
@@ -29,6 +28,12 @@ function compareJerseyNumber(aNum, bNum, dir = 'asc') {
     cmp = sa.localeCompare(sb, 'zh-Hant', { numeric: true });
   }
   return dir === 'desc' ? -cmp : cmp;
+}
+
+function sessionTypeBadgeStyle(stype){
+  if(stype==='友誼賽')return 'bg-purple-100 text-purple-900';
+  if(stype==='加強班')return 'bg-orange-100 text-orange-900';
+  return 'bg-sky-100 text-sky-900';
 }
 
 function getParentAlerts(stList){
@@ -78,7 +83,7 @@ function LineBadgeBtn({url,label,className=''}){
   );
 }
 
-function App(){const [user,U]=useState(null),[students,S]=useState([]),[tab,T]=useState('checkin'),[campus,C]=useState('ALL'),[day,D]=useState(new Date().toLocaleDateString('en-CA')),[login,L]=useState({username:'',password:''}),[form,F]=useState(null),[admins,A]=useState([]),[announcements,ANN]=useState([]),[courseData,CD]=useState({enabled:true,sessions:[]}),[sysSettings,SS]=useState({bookingEnabled:true,lineEnabled:false,lineUrl:'',lineLabel:'加入官方 LINE 聯繫'}),[pubConfig,PC]=useState({lineEnabled:false,lineUrl:'',lineLabel:'加入官方 LINE 聯繫'}),[annFilterCampus,AFC]=useState('ALL'),[annFilterAudience,AFA]=useState('ALL'),[parentAlerts,PA]=useState([]),[msg,M]=useState(''),[importing,IMP]=useState(false),[notes,N]=useState({}),[modalError,ME]=useState(''),[showPwd,SP]=useState({}),[numSort,NS]=useState('asc');const togglePwd=k=>SP(p=>({...p,[k]:!p[k]}));const eyeBtn=k=><button type="button" onClick={()=>togglePwd(k)} className="px-3 text-xs font-bold text-slate-600 hover:text-blue-950 whitespace-nowrap select-none">{showPwd[k]?'🙈 隱藏':'👁 顯示'}</button>;
+function App(){const [user,U]=useState(null),[students,S]=useState([]),[tab,T]=useState('checkin'),[campus,C]=useState('ALL'),[day,D]=useState(new Date().toLocaleDateString('en-CA')),[attSessionType,AST]=useState('常態課程'),[login,L]=useState({username:'',password:''}),[form,F]=useState(null),[admins,A]=useState([]),[announcements,ANN]=useState([]),[courseData,CD]=useState({enabled:true,sessions:[]}),[sysSettings,SS]=useState({bookingEnabled:true,lineEnabled:false,lineUrl:'',lineLabel:'加入官方 LINE 聯繫'}),[pubConfig,PC]=useState({lineEnabled:false,lineUrl:'',lineLabel:'加入官方 LINE 聯繫'}),[annFilterCampus,AFC]=useState('ALL'),[annFilterAudience,AFA]=useState('ALL'),[parentAlerts,PA]=useState([]),[msg,M]=useState(''),[importing,IMP]=useState(false),[notes,N]=useState({}),[modalError,ME]=useState(''),[showPwd,SP]=useState({}),[numSort,NS]=useState('asc');const togglePwd=k=>SP(p=>({...p,[k]:!p[k]}));const eyeBtn=k=><button type="button" onClick={()=>togglePwd(k)} className="px-3 text-xs font-bold text-slate-600 hover:text-blue-950 whitespace-nowrap select-none">{showPwd[k]?'🙈 隱藏':'👁 顯示'}</button>;
 const cycleNumSort=()=>NS(prev=>prev==='asc'?'desc':prev==='desc'?'none':'asc');
 const allowedCampuses=user?.role==='superadmin'?ALL_CAMPUSES:(user?.campuses?.length?user.campuses:ALL_CAMPUSES);
 const loadPubConfig=()=>api('/public-config').then(PC).catch(()=>{});
@@ -89,7 +94,11 @@ useEffect(()=>{if(user){const ac=user.role==='superadmin'?ALL_CAMPUSES:(user?.ca
 const setCampusSafe=(ac)=>{if(ac.length===1)C(ac[0]);else C('ALL')};
 const filtered=students.filter(s=>campus==='ALL'||s.campus===campus);
 const sortedStudents=numSort==='none'?filtered:[...filtered].sort((a,b)=>compareJerseyNumber(a.number,b.number,numSort)||String(a.name||'').localeCompare(String(b.name||''),'zh-Hant'));
-const [onlyPresent,OP]=useState(false);const presentCount=filtered.filter(s=>s.attendanceHistory?.some(a=>a.date===day&&a.status==='present')).length;const checkinStudents=onlyPresent?filtered.filter(s=>s.attendanceHistory?.some(a=>a.date===day&&a.status==='present')):filtered;const superuser=user?.role==='superadmin';const labels={jersey:'制服',pants:'球褲',practiceShirt:'練習衣',hat:'帽子',belt:'皮帶',towel:'毛巾'};
+const [onlyPresent,OP]=useState(false);
+const matchAtt=(a,d,st)=>a.date===d && (a.sessionType||'常態課程')===st;
+const presentCount=filtered.filter(s=>s.attendanceHistory?.some(a=>matchAtt(a,day,attSessionType)&&a.status==='present')).length;
+const checkinStudents=onlyPresent?filtered.filter(s=>s.attendanceHistory?.some(a=>matchAtt(a,day,attSessionType)&&a.status==='present')):filtered;
+const superuser=user?.role==='superadmin';const labels={jersey:'制服',pants:'球褲',practiceShirt:'練習衣',hat:'帽子',belt:'皮帶',towel:'毛巾'};
 const phoneGroupCount=students.reduce((acc,st)=>{if(st.parentPhone)acc[st.parentPhone]=(acc[st.parentPhone]||0)+1;return acc},{});
 const normPhoneInput=(v)=>String(v||'').replace(/\D/g,'');
 const existingParentMatch=form?.kind==='student'?students.find(s=>s.parentPhone && s.parentPhone===normPhoneInput(form.parentPhone)):null;
@@ -167,7 +176,7 @@ const openAddBookingModal=(cs)=>{
   openForm({
     kind:'adminAddBooking',
     csid:cs.id,
-    sessionTitle:`${cs.date} ${cs.title}${cs.location?'（📍'+cs.location+'）':''}`,
+    sessionTitle:`${cs.date} [${cs.sessionType||'常態課程'}] ${cs.title}${cs.location?'（📍'+cs.location+'）':''}`,
     candidates,
     studentId:candidates[0]?.id||'',
     autoCheckinPresent:cs.date===day
@@ -190,7 +199,7 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
   </section>}
   {courseData.enabled&&<section className="bg-white p-5 rounded-xl mb-4 border-l-4 border-emerald-600 shadow-sm">
     <div className="flex items-center justify-between mb-3">
-      <h2 className="text-lg font-black text-blue-950">📅 近期開放課程與友誼賽預約</h2>
+      <h2 className="text-lg font-black text-blue-950">📅 近期開放課程、加強班與友誼賽預約</h2>
       <span className="text-xs text-slate-500">可預約場次：{courseData.sessions.length} 場</span>
     </div>
     {courseData.sessions.length===0?<p className="text-sm text-slate-500 py-2">目前尚無開放預約的近期課程或友誼賽。</p>:<div className="divide-y">
@@ -201,13 +210,13 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
         return <div key={cs.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2 mb-1">
-              <span className={'text-xs font-bold px-2 py-0.5 rounded '+(cs.sessionType==='友誼賽'?'bg-purple-100 text-purple-900':'bg-sky-100 text-sky-900')}>{cs.sessionType}</span>
+              <span className={'text-xs font-bold px-2 py-0.5 rounded '+sessionTypeBadgeStyle(cs.sessionType)}>{cs.sessionType}</span>
               <span className="bg-slate-100 text-slate-800 text-xs font-bold px-2 py-0.5 rounded">{badgeCampus(cs.campus)}</span>
               {cs.location&&<span className="bg-amber-100 text-amber-900 text-xs font-bold px-2 py-0.5 rounded">📍 {cs.location}</span>}
               <strong className="text-base text-slate-900">{cs.date} {cs.timeSlot&&`（${cs.timeSlot}）`}</strong>
               <span className="font-bold text-blue-950">{cs.title}</span>
             </div>
-            <p className="text-xs text-slate-500">已預約：{cs.bookedCount} 人{cs.maxStudents>0?` / 上限 ${cs.maxStudents} 人`:'（不限人數）'}{!cs.isOpen?'｜已截止報名':''}</p>
+            <p className="text-xs text-slate-500">已預約：{cs.bookedCount} 人{cs.maxStudents>0?` / 上限 ${cs.maxStudents} 人`:'（不限人數）'}{!cs.isOpen?'｜已截止報名':''}{cs.sessionType==='加強班'?'｜參加加強班計為 1 堂課程':''}</p>
           </div>
           <div className="flex flex-col gap-1.5 items-end">
             {eligibleKids.length<=1
@@ -234,22 +243,24 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
       })}
     </div>}
   </section>}
-  <section className="bg-white p-5 rounded-xl mb-4 border-l-4 border-amber-500 shadow-sm"><div className="flex items-center justify-between mb-3"><h2 className="text-lg font-black text-blue-950">📢 學院最新公告</h2><span className="text-xs text-slate-500">共 {announcements.length} 則公告</span></div>{announcements.length===0?<p className="text-sm text-slate-500 py-2">目前尚無最新公告。</p>:<ul className="divide-y">{announcements.map(ann=><li key={ann.id} className="py-3"><div className="flex flex-wrap items-center gap-2 mb-1">{ann.pinned&&<span className="bg-red-600 text-white text-xs font-bold px-2 py-0.5 rounded">置頂</span>}<span className="bg-sky-100 text-sky-900 text-xs font-bold px-2 py-0.5 rounded">{ann.campus==='ALL'?'全學院公告':ann.campus}</span><strong className="text-base text-slate-900">{ann.title}</strong><span className="text-xs text-slate-400 ml-auto">{ann.createdAt}</span></div><p className="text-sm text-slate-700 whitespace-pre-line leading-relaxed pl-1">{ann.content}</p></li>)}</ul>}</section>{students.map(s=><section key={s.id} className="bg-white p-5 rounded-xl mb-4"><h2 className="text-xl font-black">{s.name} #{s.number}</h2><p>{s.campus}｜方案 {s.planType}｜到期 {s.expiryDate}</p><p className="my-3">剩餘堂數：{s.remainingClasses}/{s.totalClasses}{s.legacyClasses>0&&<span className="ml-2 text-xs bg-amber-100 text-amber-900 px-2 py-1 rounded font-bold">含原本剩餘 {s.legacyClasses} 堂（不限期，優先扣除）</span>}｜剩餘請假：{s.remainingLeaves}/{s.totalLeaves}</p>{btn('線上續約',()=>openForm({kind:'renewal',sid:s.id,planType:'A',bankLast5:''}),'bg-orange-500')}<h3 className="font-bold mt-4">出席紀錄與教練評語</h3>{s.attendanceHistory.map(a=><p key={a.id} className="border-b py-2">{a.date} {a.status} {a.note}</p>)}<h3 className="font-bold mt-4">裝備領用</h3>{Object.entries(labels).map(([k,v])=><p key={k}>{v}：{s.equipment[k]?.issued?'已領':'未領'} {s.equipment[k]?.size}</p>)}<h3 className="font-bold mt-4">續約紀錄</h3>{s.renewalRequests.map(r=><p key={r.id}>{r.requestTime} 方案{r.planType} {r.status}</p>)}</section>)}</>}
+  <section className="bg-white p-5 rounded-xl mb-4 border-l-4 border-amber-500 shadow-sm"><div className="flex items-center justify-between mb-3"><h2 className="text-lg font-black text-blue-950">📢 學院最新公告</h2><span className="text-xs text-slate-500">共 {announcements.length} 則公告</span></div>{announcements.length===0?<p className="text-sm text-slate-500 py-2">目前尚無最新公告。</p>:<ul className="divide-y">{announcements.map(ann=><li key={ann.id} className="py-3"><div className="flex flex-wrap items-center gap-2 mb-1">{ann.pinned&&<span className="bg-red-600 text-white text-xs font-bold px-2 py-0.5 rounded">置頂</span>}<span className="bg-sky-100 text-sky-900 text-xs font-bold px-2 py-0.5 rounded">{ann.campus==='ALL'?'全學院公告':ann.campus}</span><strong className="text-base text-slate-900">{ann.title}</strong><span className="text-xs text-slate-400 ml-auto">{ann.createdAt}</span></div><p className="text-sm text-slate-700 whitespace-pre-line leading-relaxed pl-1">{ann.content}</p></li>)}</ul>}</section>{students.map(s=><section key={s.id} className="bg-white p-5 rounded-xl mb-4"><h2 className="text-xl font-black">{s.name} #{s.number}</h2><p>{s.campus}｜方案 {s.planType}｜到期 {s.expiryDate}</p><p className="my-3">剩餘堂數：{s.remainingClasses}/{s.totalClasses}{s.legacyClasses>0&&<span className="ml-2 text-xs bg-amber-100 text-amber-900 px-2 py-1 rounded font-bold">含原本剩餘 {s.legacyClasses} 堂（不限期，優先扣除）</span>}｜剩餘請假：{s.remainingLeaves}/{s.totalLeaves}</p>{btn('線上續約',()=>openForm({kind:'renewal',sid:s.id,planType:'A',bankLast5:''}),'bg-orange-500')}<h3 className="font-bold mt-4">出席紀錄與教練評語</h3>{s.attendanceHistory.map(a=><p key={a.id} className="border-b py-2 flex flex-wrap items-center gap-2"><span>{a.date}</span><span className={'text-xs font-bold px-2 py-0.5 rounded '+sessionTypeBadgeStyle(a.sessionType||'常態課程')}>{a.sessionType||'常態課程'}</span><span>{a.status} {a.note}</span></p>)}<h3 className="font-bold mt-4">裝備領用</h3>{Object.entries(labels).map(([k,v])=><p key={k}>{v}：{s.equipment[k]?.issued?'已領':'未領'} {s.equipment[k]?.size}</p>)}<h3 className="font-bold mt-4">續約紀錄</h3>{s.renewalRequests.map(r=><p key={r.id}>{r.requestTime} 方案{r.planType} {r.status}</p>)}</section>)}</>}
 
-{tab==='checkin'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl overflow-x-auto"><h2 className="font-bold text-lg">⚾ 快捷點名與評語</h2><div className="flex flex-wrap items-center gap-3 my-3"><span className="bg-emerald-100 text-emerald-900 font-bold rounded-lg px-4 py-2">當日實際到課：{presentCount} 人</span><label className="flex items-center gap-2"><input type="checkbox" checked={onlyPresent} onChange={e=>OP(e.target.checked)}/>僅顯示到課學員</label><span className="text-sm text-slate-500">依日期及目前選擇分館統計（不含請假、缺席）</span></div><label>點名日期 <input type="date" className="border p-2 rounded" value={day} onChange={e=>D(e.target.value)}/></label>
+{tab==='checkin'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl overflow-x-auto"><h2 className="font-bold text-lg">⚾ 快捷點名與評語</h2><div className="flex flex-wrap items-center gap-3 my-3"><span className="bg-emerald-100 text-emerald-900 font-bold rounded-lg px-4 py-2">當日【{attSessionType}】實際到課：{presentCount} 人</span><label className="flex items-center gap-2"><input type="checkbox" checked={onlyPresent} onChange={e=>OP(e.target.checked)}/>僅顯示到課學員</label><span className="text-sm text-slate-500">同一天若有「常態課程」與「加強班」，兩者獨立點名與扣堂</span></div><div className="flex flex-wrap items-center gap-3"><label>點名日期 <input type="date" className="border p-2 rounded" value={day} onChange={e=>D(e.target.value)}/></label><div className="inline-flex items-center bg-slate-100 p-1 rounded-lg border"><span className="text-xs font-bold text-slate-600 px-2">下方點名表課程類型：</span>{['常態課程','加強班'].map(st=><button key={st} type="button" onClick={()=>AST(st)} className={'px-3 py-1.5 rounded-md text-xs font-black transition '+(attSessionType===st?(st==='加強班'?'bg-orange-500 text-white shadow':'bg-blue-900 text-white shadow'):'text-slate-700 hover:bg-slate-200')}>{st==='加強班'?'🔥 加強班':'⚾ 常態課程'}</button>)}</div></div>
 
 {courseData.enabled && dayCourseSessions.length>0 && <div className="mt-4 bg-amber-50 border-2 border-amber-400 rounded-xl p-4">
   <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-    <h3 className="font-black text-base text-amber-950">📋 當日家長預約點名確認條（{day}）</h3>
-    <span className="text-xs text-amber-900">可直接確認「到課／請假」，若有臨時增加人員亦可點擊「＋臨時新增人員」</span>
+    <h3 className="font-black text-base text-amber-950">📋 當日場次預約點名確認條（{day}）</h3>
+    <span className="text-xs text-amber-900">同一天若同時有「常態課程」與「加強班」，各自確認到課皆會獨立扣 1 堂</span>
   </div>
-  {dayCourseSessions.map(cs=><div key={cs.id} className="bg-white rounded-lg p-3 mb-2 border border-amber-200">
+  {dayCourseSessions.map(cs=>{
+    const csAttType=cs.attendanceSessionType||(cs.sessionType==='加強班'?'加強班':'常態課程');
+    return <div key={cs.id} className="bg-white rounded-lg p-3 mb-2 border border-amber-200">
     <div className="flex flex-wrap items-center gap-2 mb-2">
-      <span className={'text-xs font-bold px-2 py-0.5 rounded '+(cs.sessionType==='友誼賽'?'bg-purple-100 text-purple-900':'bg-sky-100 text-sky-900')}>{cs.sessionType}</span>
+      <span className={'text-xs font-bold px-2 py-0.5 rounded '+sessionTypeBadgeStyle(cs.sessionType)}>{cs.sessionType}</span>
       <span className="bg-slate-100 text-slate-800 text-xs font-bold px-2 py-0.5 rounded">{badgeCampus(cs.campus)}</span>
       {cs.location&&<span className="bg-amber-100 text-amber-900 text-xs font-bold px-2 py-0.5 rounded">📍 {cs.location}</span>}
       <strong className="text-sm">{cs.title} {cs.timeSlot&&`（${cs.timeSlot}）`}</strong>
-      <span className="text-xs text-slate-500">名單共 {cs.bookedStudents.length} 人</span>
+      <span className="text-xs text-slate-500">名單共 {cs.bookedStudents.length} 人（計入：{csAttType}）</span>
       <div className="ml-auto">
         {btn('＋臨時新增人員',()=>openAddBookingModal(cs),'bg-indigo-700 text-white')}
       </div>
@@ -264,11 +275,11 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
           </div>
           <div className="flex flex-wrap items-center">
             {bs.attendanceStatus
-              ?<><span className="font-bold text-xs mr-2">{stLabel}</span>{btn('取消重設',()=>call(()=>api('/students/'+bs.studentId+'/attendance/'+day,'DELETE')),'bg-slate-600 text-white')}</>
+              ?<><span className="font-bold text-xs mr-2">{stLabel}（{csAttType}）</span>{btn('取消重設',()=>call(()=>api('/students/'+bs.studentId+'/attendance/'+day+'?sessionType='+encodeURIComponent(csAttType),'DELETE')),'bg-slate-600 text-white')}</>
               :<>
-                {btn('✅ 確認到課',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,status:'present',note:notes[bs.studentId]||''})),'bg-green-600 text-white')}
-                {btn('🟡 確認請假',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,status:'leave',note:notes[bs.studentId]||''})),'bg-amber-500 text-white')}
-                {btn('🔴 缺席',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,status:'absent',note:notes[bs.studentId]||''})),'bg-red-600 text-white')}
+                {btn('✅ 確認到課',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,sessionType:csAttType,status:'present',note:notes[bs.studentId]||''})),'bg-green-600 text-white')}
+                {btn('🟡 確認請假',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,sessionType:csAttType,status:'leave',note:notes[bs.studentId]||''})),'bg-amber-500 text-white')}
+                {btn('🔴 缺席',()=>call(()=>api('/students/'+bs.studentId+'/attendance','POST',{date:day,sessionType:csAttType,status:'absent',note:notes[bs.studentId]||''})),'bg-red-600 text-white')}
                 {btn('移除預約',async()=>{if(!window.confirm('確定將「'+bs.studentName+'」從此場次名單移除？'))return;await call(()=>api('/course-sessions/'+cs.id+'/admin-book/'+bs.studentId,'DELETE'))},'bg-slate-400 text-white')}
               </>
             }
@@ -276,27 +287,28 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
         </div>;
       })}
     </div>}
-  </div>)}
+  </div>;
+  })}
 </div>}
 
-<table className="w-full text-sm mt-4"><thead><tr className="bg-slate-100">{['學員','剩餘堂數','點名狀態','教練評語','調整'].map(x=><th key={x} className="p-2 text-left">{x}</th>)}</tr></thead><tbody>{checkinStudents.map(s=>{let a=s.attendanceHistory.find(x=>x.date===day);return <tr className="border-b" key={s.id}><td className="p-2 font-bold">{s.name} #{s.number}<p className="text-xs">{s.campus}</p></td><td>{s.remainingClasses}/{s.totalClasses}{s.legacyClasses>0&&<p className="text-xs text-amber-800 font-bold">原本剩餘：{s.legacyClasses} 堂（優先扣）</p>}</td><td>{a?<>{a.status}{a.status!=='leave'&&<span className="ml-1 text-xs text-slate-500">({a.deductedFrom==='legacy'?'扣原本堂數':'扣新購方案'})</span>}{btn('取消點名',()=>call(()=>api('/students/'+s.id+'/attendance/'+day,'DELETE')),'bg-red-600')}</>:['present','leave','absent'].map((x,i)=>btn(['到課','請假','缺席'][i],()=>call(()=>api('/students/'+s.id+'/attendance','POST',{date:day,status:x,note:notes[s.studentId]||''})),['bg-green-600','bg-amber-500','bg-red-600'][i]+' text-white'))}</td><td><input className="border p-2" placeholder={a?.note||'教練評語'} value={notes[s.id]||''} onChange={e=>N({...notes,[s.id]:e.target.value})}/>{btn('保存',()=>call(()=>api('/students/'+s.id+'/attendance/'+day,'PATCH',{note:notes[s.id]||''})),'bg-blue-900')}</td><td>{superuser&&btn('調整',()=>openForm({kind:'balance',sid:s.id,remainingClasses:s.remainingClasses,legacyClasses:s.legacyClasses||0,remainingLeaves:s.remainingLeaves,reason:''}),'bg-purple-700')}</td></tr>})}</tbody></table></section>}
+<table className="w-full text-sm mt-4"><thead><tr className="bg-slate-100">{['學員','剩餘堂數',`點名狀態（${attSessionType}）`,'當日其他課程紀錄','教練評語','調整'].map(x=><th key={x} className="p-2 text-left">{x}</th>)}</tr></thead><tbody>{checkinStudents.map(s=>{let a=s.attendanceHistory.find(x=>matchAtt(x,day,attSessionType));let others=s.attendanceHistory.filter(x=>x.date===day && (x.sessionType||'常態課程')!==attSessionType);return <tr className="border-b" key={s.id}><td className="p-2 font-bold">{s.name} #{s.number}<p className="text-xs">{s.campus}</p></td><td>{s.remainingClasses}/{s.totalClasses}{s.legacyClasses>0&&<p className="text-xs text-amber-800 font-bold">原本剩餘：{s.legacyClasses} 堂（優先扣）</p>}</td><td>{a?<><span className={'text-xs font-bold px-2 py-0.5 rounded mr-1 '+sessionTypeBadgeStyle(attSessionType)}>{attSessionType}</span>{a.status}{a.status!=='leave'&&<span className="ml-1 text-xs text-slate-500">({a.deductedFrom==='legacy'?'扣原本堂數':'扣新購方案'})</span>}{btn('取消點名',()=>call(()=>api('/students/'+s.id+'/attendance/'+day+'?sessionType='+encodeURIComponent(attSessionType),'DELETE')),'bg-red-600')}</>:['present','leave','absent'].map((x,i)=>btn(['到課','請假','缺席'][i],()=>call(()=>api('/students/'+s.id+'/attendance','POST',{date:day,sessionType:attSessionType,status:x,note:notes[s.studentId]||''})),['bg-green-600','bg-amber-500','bg-red-600'][i]+' text-white'))}</td><td className="p-2">{others.length===0?<span className="text-xs text-slate-400">—</span>:others.map(o=><span key={o.id} className={'inline-block text-xs font-bold px-2 py-0.5 rounded mr-1 '+sessionTypeBadgeStyle(o.sessionType||'常態課程')}>{o.sessionType||'常態課程'}：{o.status==='present'?'✅到課':o.status==='leave'?'🟡請假':'🔴缺席'}</span>)}</td><td><input className="border p-2" placeholder={a?.note||'教練評語'} value={notes[s.id]||''} onChange={e=>N({...notes,[s.id]:e.target.value})}/>{btn('保存',()=>call(()=>api('/students/'+s.id+'/attendance/'+day,'PATCH',{sessionType:attSessionType,note:notes[s.id]||''})),'bg-blue-900')}</td><td>{superuser&&btn('調整',()=>openForm({kind:'balance',sid:s.id,remainingClasses:s.remainingClasses,legacyClasses:s.legacyClasses||0,remainingLeaves:s.remainingLeaves,reason:''}),'bg-purple-700')}</td></tr>})}</tbody></table></section>}
 
 {tab==='courses'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl">
   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
     <div>
-      <h2 className="font-bold text-lg">📅 課程與友誼賽開課管理</h2>
-      <p className="text-xs text-slate-500">管理員與超級管理員皆可新增、編輯、刪除場次，或手動增減預約學員名單。</p>
+      <h2 className="font-bold text-lg">📅 課程、加強班與友誼賽開課管理</h2>
+      <p className="text-xs text-slate-500">管理員與超級管理員皆可新增、編輯、刪除場次（包含「常態課程」、「加強班」、「友誼賽」），或手動增減預約學員名單。</p>
     </div>
     <div className="flex flex-wrap items-center">
       {btn(courseData.enabled?'🟢 目前狀態：已開放家長預約（點此關閉）':'⚪ 目前狀態：已關閉家長預約（點此開啟）',()=>call(()=>api('/settings','PATCH',{bookingEnabled:!courseData.enabled})),courseData.enabled?'bg-emerald-700 text-white':'bg-slate-600 text-white')}
-      {btn('＋開啟新課程／友誼賽',()=>openForm({kind:'courseSession',date:day,campus:annTargetChoices[0]||'ALL',sessionType:'常態課程',title:'',location:'',timeSlot:'',maxStudents:0,isOpen:true}),'bg-orange-500 text-blue-950')}
+      {btn('＋開啟新課程／加強班／友誼賽',()=>openForm({kind:'courseSession',date:day,campus:annTargetChoices[0]||'ALL',sessionType:'常態課程',title:'',location:'',timeSlot:'',maxStudents:0,isOpen:true}),'bg-orange-500 text-blue-950')}
     </div>
   </div>
-  {courseData.sessions.length===0?<p className="text-sm text-slate-500 p-4">目前尚無已建立的課程或友誼賽場次，請點擊右上角「＋開啟新課程／友誼賽」。</p>:<div className="divide-y">
+  {courseData.sessions.length===0?<p className="text-sm text-slate-500 p-4">目前尚無已建立的課程或友誼賽場次，請點擊右上角「＋開啟新課程／加強班／友誼賽」。</p>:<div className="divide-y">
     {courseData.sessions.map(cs=><div key={cs.id} className="p-3 flex flex-wrap items-start justify-between gap-3">
       <div className="flex-1 min-w-[260px]">
         <div className="flex flex-wrap items-center gap-2 mb-1">
-          <span className={'text-xs font-bold px-2 py-0.5 rounded '+(cs.sessionType==='友誼賽'?'bg-purple-100 text-purple-900':'bg-sky-100 text-sky-900')}>{cs.sessionType}</span>
+          <span className={'text-xs font-bold px-2 py-0.5 rounded '+sessionTypeBadgeStyle(cs.sessionType)}>{cs.sessionType}</span>
           <span className="bg-slate-100 text-slate-800 text-xs font-bold px-2 py-0.5 rounded">{badgeCampus(cs.campus)}</span>
           {cs.location&&<span className="bg-amber-100 text-amber-900 text-xs font-bold px-2 py-0.5 rounded">📍 {cs.location}</span>}
           <strong className="text-base">{cs.date} {cs.timeSlot&&`（${cs.timeSlot}）`} — {cs.title}</strong>
@@ -312,7 +324,7 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
       </div>
       <div className="flex flex-wrap items-center">
         {btn('＋臨時加人',()=>openAddBookingModal(cs),'bg-indigo-700 text-white')}
-        {btn('前往當日點名',()=>{D(cs.date);T('checkin')},'bg-blue-900 text-white')}
+        {btn('前往當日點名',()=>{D(cs.date);AST(cs.sessionType==='加強班'?'加強班':'常態課程');T('checkin')},'bg-blue-900 text-white')}
         {btn('編輯場次',()=>openForm({kind:'editCourseSession',csid:cs.id,date:cs.date,campus:cs.campus||'ALL',sessionType:cs.sessionType||'常態課程',title:cs.title||'',location:cs.location||'',timeSlot:cs.timeSlot||'',maxStudents:cs.maxStudents||0,isOpen:!!cs.isOpen}),'bg-sky-700 text-white')}
         {btn(cs.isOpen?'關閉報名':'重新開放',()=>call(()=>api('/course-sessions/'+cs.id+'/toggle','PATCH')),cs.isOpen?'bg-slate-600 text-white':'bg-emerald-700 text-white')}
         {btn('刪除場次',async()=>{if(!window.confirm('確定刪除「'+cs.date+' '+cs.title+'」場次及預約紀錄？'))return;await call(()=>api('/course-sessions/'+cs.id,'DELETE'))},'bg-red-700 text-white')}
@@ -323,7 +335,7 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
 
 {tab==='students'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl overflow-x-auto"><div className="flex flex-wrap items-center justify-between gap-2 mb-3"><h2 className="font-bold text-lg">學員名冊（共 {sortedStudents.length} 位）</h2><div className="flex items-center gap-2 text-xs"><span className="text-slate-500">背號排序：</span><button type="button" onClick={()=>NS('asc')} className={'px-2.5 py-1 rounded font-bold border '+(numSort==='asc'?'bg-blue-900 text-white border-blue-900':'bg-white text-slate-700 border-slate-300 hover:bg-slate-100')}>⬆️ 由小到大</button><button type="button" onClick={()=>NS('desc')} className={'px-2.5 py-1 rounded font-bold border '+(numSort==='desc'?'bg-blue-900 text-white border-blue-900':'bg-white text-slate-700 border-slate-300 hover:bg-slate-100')}>⬇️ 由大到小</button><button type="button" onClick={()=>NS('none')} className={'px-2.5 py-1 rounded font-bold border '+(numSort==='none'?'bg-blue-900 text-white border-blue-900':'bg-white text-slate-700 border-slate-300 hover:bg-slate-100')}>分館預設</button></div></div><table className="w-full text-sm"><thead><tr className="bg-slate-100"><th className="p-3 text-left"><button type="button" onClick={cycleNumSort} title="點擊切換背號排序" className="inline-flex items-center gap-1 font-bold hover:text-blue-800 select-none"><span>背號</span><span>{numSort==='asc'?'⬆️':numSort==='desc'?'⬇️':'↕️'}</span></button></th>{['學員','場域','家長登入帳號（手機）','登入密碼與狀態','方案','剩餘堂數','到期日','操作'].map(x=><th key={x} className="p-3 text-left">{x}</th>)}</tr></thead><tbody>{sortedStudents.map(s=>{const stuPwdKey='stu_'+(s.parentPhone||s.id);const hasStuPwd=!!s.parentPassword;return <tr key={s.id} className="border-b"><td className="p-2 font-mono font-bold text-slate-700">{s.number||'-'}</td><td className="p-2 font-bold">{s.name}<span className="ml-1 text-xs text-slate-500">({s.studentType})</span></td><td className="p-2">{s.campus}</td><td className="p-2 font-mono">{s.parentPhone}{s.parentName&&<span className="block font-sans text-xs text-slate-500">{s.parentName}</span>}{phoneGroupCount[s.parentPhone]>1&&<span className="mt-0.5 inline-block font-sans bg-indigo-100 text-indigo-900 text-xs font-bold px-2 py-0.5 rounded">同家長 {phoneGroupCount[s.parentPhone]} 位</span>}</td><td className="p-2"><div className="flex flex-wrap items-center gap-1.5">{s.parentActive?<span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-2 py-0.5 rounded">🟢 啟用</span>:<span className="bg-red-100 text-red-700 text-xs font-bold px-2 py-0.5 rounded">🔴 停用</span>}{superuser&&<span className="font-mono text-xs">{hasStuPwd?<span className="inline-flex items-center gap-1 bg-slate-100 px-2 py-0.5 rounded"><span>{showPwd[stuPwdKey]?s.parentPassword:'••••••••••'}</span><button type="button" onClick={()=>togglePwd(stuPwdKey)} className="px-1.5 py-0.5 text-xs font-sans font-bold rounded bg-slate-200 hover:bg-slate-300 text-slate-800">{showPwd[stuPwdKey]?'🙈 隱藏':'👁 顯示密碼'}</button></span>:<span className="text-slate-400 font-sans">預設 Magic#2026（點啟用生效）</span>}</span>}</div>{superuser&&<div className="mt-1">{btn(s.parentActive?'停用帳號':'啟用家長帳號',()=>call(()=>api('/students/'+s.id+'/toggle-parent','PATCH')),s.parentActive?'bg-amber-600 text-white':'bg-teal-700 text-white')}{btn('重設密碼',()=>openForm({kind:'resetStudentPassword',sid:s.id,studentName:s.name,newPassword:''}),'bg-blue-800 text-white')}</div>}</td><td className="p-2">{s.planType}</td><td className="p-2">{s.remainingClasses}{s.legacyClasses>0&&<p className="text-xs text-amber-800 font-bold">含原本剩餘 {s.legacyClasses} 堂</p>}</td><td className="p-2">{s.expiryDate}</td><td className="p-2">{btn('✏️ 編輯資料',()=>openForm({kind:'editStudent',sid:s.id,name:s.name||'',number:s.number||'',campus:s.campus||allowedCampuses[0]||'仁德學院',parentName:s.parentName||'',parentPhone:s.parentPhone||'',studentType:s.studentType||'新生',planType:s.planType||'A',purchaseDate:s.purchaseDate||day,expiryDate:s.expiryDate===NO_EXPIRY_LABEL?'':(s.expiryDate||'')}),'bg-sky-700 text-white')}{superuser&&btn('刪除學員',async()=>{if(!window.confirm('確定永久刪除「'+s.name+'」？\n將一併刪除點名、續約及預約資料，無法復原。'))return;await call(()=>api('/students/'+s.id,'DELETE'))},'bg-red-700 text-white')}</td></tr>})}</tbody></table></section>}
 
-{tab==='stats'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl"><h2 className="font-bold text-lg">出席率統計</h2>{filtered.map(s=>{let a=s.attendanceHistory.filter(x=>['present','leave','absent'].includes(x.status)),n=a.filter(x=>x.status==='present').length;return <p key={s.id} className="border-b p-3">{s.name}（{s.campus}）：到課 {n}、請假 {a.filter(x=>x.status==='leave').length}、缺席 {a.filter(x=>x.status==='absent').length}，出席率 {a.length?(n/a.length*100).toFixed(1):'0.0'}%</p>})}</section>}
+{tab==='stats'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl"><h2 className="font-bold text-lg">出席率統計</h2>{filtered.map(s=>{let a=s.attendanceHistory.filter(x=>['present','leave','absent'].includes(x.status)),n=a.filter(x=>x.status==='present').length,extra=a.filter(x=>(x.sessionType||'常態課程')==='加強班'&&x.status==='present').length;return <p key={s.id} className="border-b p-3">{s.name}（{s.campus}）：總到課 {n} 堂{extra>0?`（含加強班 ${extra} 堂）`:''}、請假 {a.filter(x=>x.status==='leave').length}、缺席 {a.filter(x=>x.status==='absent').length}，出席率 {a.length?(n/a.length*100).toFixed(1):'0.0'}%</p>})}</section>}
 
 {tab==='equipment'&&user.role!=='parent'&&<section className="bg-white p-4 rounded-xl"><h2 className="font-bold text-lg">裝備領用管理</h2>{filtered.map(s=><div key={s.id} className="border-b p-3 flex justify-between"><span>{s.name} #{s.number} — {s.equipment.status}</span>{btn('登記與修改',()=>openForm({kind:'equipment',sid:s.id,equipment:structuredClone(s.equipment)}),'bg-blue-900')}</div>)}</section>}
 
@@ -336,7 +348,7 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
 
 {parentAlerts.length>0&&<div className="fixed inset-0 bg-slate-900/75 flex items-center justify-center p-4 z-50"><div className="bg-white p-6 rounded-2xl max-w-lg w-full shadow-2xl border-t-8 border-amber-500"><div className="flex items-center gap-2 mb-3"><span className="text-2xl">⚠️</span><h2 className="font-black text-xl text-blue-950">課務與續約重要提醒</h2></div><div className="space-y-3 mb-5 max-h-[60vh] overflow-auto">{parentAlerts.map((al,idx)=><div key={idx} className={'p-3 rounded-lg border '+(al.type==='low_classes'?'bg-red-50 border-red-200 text-red-900':'bg-amber-50 border-amber-200 text-amber-950')}><p className="font-bold text-sm mb-1">{al.title}</p><p className="text-xs leading-relaxed">{al.desc}</p></div>)}</div><div className="flex flex-wrap justify-end gap-2">{btn('立即線上續約',()=>{const targetSid=parentAlerts[0]?.sid||students[0]?.id;PA([]);if(targetSid)openForm({kind:'renewal',sid:targetSid,planType:'A',bankLast5:''})},'bg-orange-500 text-blue-950')}{btn('我知道了',()=>PA([]),'bg-blue-950 text-white')}</div></div></div>}
 
-{form&&<div className="fixed inset-0 bg-slate-900/70 flex items-center justify-center p-4 z-50"><div className="bg-white p-6 rounded-xl max-w-lg w-full max-h-[90vh] overflow-auto"><h2 className="font-black text-xl mb-3">{({lineSettings:'LINE 官方連結設定',student:'新增學員',editStudent:'編輯學員基本資料',equipment:'裝備登記',renewal:'續約申請',balance:'調整堂數',courseSession:'開啟課程／友誼賽',editCourseSession:'編輯課程／友誼賽',adminAddBooking:'臨時新增上課學員',announcement:'發佈新公告',editAnnouncement:'編輯公告',admin:'新增管理員',editAdminCampuses:'設定管理員可管理的學院',resetAdminPassword:'重設管理員密碼',password:'修改密碼',resetStudentPassword:'重設家長登入密碼'})[form.kind]}</h2>{modalError&&<p role="alert" className="bg-red-50 text-red-700 border border-red-200 p-3 rounded mb-3 text-sm whitespace-pre-line">⚠ {modalError}</p>}
+{form&&<div className="fixed inset-0 bg-slate-900/70 flex items-center justify-center p-4 z-50"><div className="bg-white p-6 rounded-xl max-w-lg w-full max-h-[90vh] overflow-auto"><h2 className="font-black text-xl mb-3">{({lineSettings:'LINE 官方連結設定',student:'新增學員',editStudent:'編輯學員基本資料',equipment:'裝備登記',renewal:'續約申請',balance:'調整堂數',courseSession:'開啟課程／加強班／友誼賽',editCourseSession:'編輯課程／加強班／友誼賽',adminAddBooking:'臨時新增上課學員',announcement:'發佈新公告',editAnnouncement:'編輯公告',admin:'新增管理員',editAdminCampuses:'設定管理員可管理的學院',resetAdminPassword:'重設管理員密碼',password:'修改密碼',resetStudentPassword:'重設家長登入密碼'})[form.kind]}</h2>{modalError&&<p role="alert" className="bg-red-50 text-red-700 border border-red-200 p-3 rounded mb-3 text-sm whitespace-pre-line">⚠ {modalError}</p>}
 
 {form.kind==='lineSettings'&&<>
   <p className="text-xs text-slate-600 mb-3">開啟後，系統會在登入頁、家長端頁面及頂部選單顯示 LINE 連結按鈕；關閉後即全站隱藏。</p>
@@ -370,10 +382,10 @@ return <><header className="bg-[#0B2545] text-white p-4 flex flex-wrap gap-3 ite
 {(form.kind==='courseSession'||form.kind==='editCourseSession')&&<>
   {field('date','上課／比賽日期','date')}
   <label className="block text-sm mb-2"><span className="font-bold">開放分館</span><select className="block border rounded p-2 w-full" value={form.campus||'ALL'} onChange={e=>F({...form,campus:e.target.value})}>{annTargetChoices.map(x=><option key={x} value={x}>{x==='ALL'?'全學院（仁德＋南英）':x}</option>)}</select></label>
-  {field('sessionType','場次類型','text',['常態課程','友誼賽'])}
-  {field('title','課程／友誼賽名稱（例如：週末常態訓練、友誼賽 vs XX隊）')}
+  {field('sessionType','場次類型','text',['常態課程','加強班','友誼賽'])}
+  {field('title','課程／加強班／友誼賽名稱（例如：週末常態訓練、打擊加強班、友誼賽 vs XX隊）')}
   {field('location','開課地點（例如：仁德棒球場、南英棒球場）')}
-  {field('timeSlot','時段（選填，例如：09:00-12:00）')}
+  {field('timeSlot','時段（選填，例如：13:30-16:00）')}
   {field('maxStudents','人數上限（0 代表不限人數）','number')}
   <label className="flex items-center gap-2 text-sm font-bold mb-3 cursor-pointer"><input type="checkbox" checked={!!form.isOpen} onChange={e=>F({...form,isOpen:e.target.checked})}/>開放家長預約</label>
 </>}

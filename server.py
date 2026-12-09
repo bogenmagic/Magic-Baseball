@@ -22,7 +22,8 @@ DEFAULT_PARENT_HASH=ph.hash(DEFAULT_PARENT_PASSWORD)
 NO_EXPIRY_LABEL='不限期（未購新方案）'
 ALL_CAMPUSES=['仁德學院','南英學院']
 ALL_AUDIENCES=['admin','student','all']
-SESSION_TYPES=['常態課程','友誼賽']
+SESSION_TYPES=['常態課程','加強班','友誼賽']
+ATTENDANCE_TYPES=['常態課程','加強班']
 
 def clean_text(raw)->str:
  if raw is None:return ''
@@ -30,6 +31,16 @@ def clean_text(raw)->str:
  s=unicodedata.normalize('NFKC',str(raw)).strip()
  if re.fullmatch(r'\d+\.0',s):s=s[:-2]
  return s
+
+def normalize_session_type(raw:str|None)->str:
+ t=clean_text(raw)
+ if t in SESSION_TYPES:return t
+ return '常態課程'
+
+def normalize_attendance_type(raw:str|None)->str:
+ t=clean_text(raw)
+ if t in ATTENDANCE_TYPES:return t
+ return '常態課程'
 
 def student_number_sort_key(num_raw):
  s=clean_text(num_raw)
@@ -148,7 +159,7 @@ class User(Base):
 class Student(Base):
  __tablename__='students';id=Column(String,primary_key=True,default=uid);name=Column(String);number=Column(String);campus=Column(String);parentName=Column(String);parentPhone=Column(String);studentType=Column(String);planType=Column(String);purchaseDate=Column(String);expiryDate=Column(String);totalClasses=Column(Integer);remainingClasses=Column(Integer);legacyClasses=Column('legacy_classes',Integer,default=0);totalLeaves=Column(Integer);remainingLeaves=Column(Integer);equipment=Column(JSON)
 class Attendance(Base):
- __tablename__='attendance';id=Column(String,primary_key=True,default=uid);student_id=Column(String,ForeignKey('students.id'));date=Column(String);campus=Column(String);status=Column(String);note=Column(String);deductedFrom=Column('deducted_from',String,default='plan');__table_args__=(UniqueConstraint('student_id','date'),)
+ __tablename__='attendance';id=Column(String,primary_key=True,default=uid);student_id=Column(String,ForeignKey('students.id'));date=Column(String);campus=Column(String);sessionType=Column('session_type',String,default='常態課程');status=Column(String);note=Column(String);deductedFrom=Column('deducted_from',String,default='plan')
 class Renewal(Base):
  __tablename__='renewals';id=Column(String,primary_key=True,default=uid);student_id=Column(String,ForeignKey('students.id'));planType=Column(String);bankLast5=Column(String);requestTime=Column(String);status=Column(String);confirmTime=Column(String);prevExpiryDate=Column(String);newExpiryDate=Column(String)
 class Announcement(Base):
@@ -171,6 +182,11 @@ def ensure_schema():
   conn.execute(text("UPDATE students SET legacy_classes = 0 WHERE legacy_classes IS NULL"))
   conn.execute(text("ALTER TABLE attendance ADD COLUMN IF NOT EXISTS deducted_from VARCHAR DEFAULT 'plan'"))
   conn.execute(text("UPDATE attendance SET deducted_from = 'plan' WHERE deducted_from IS NULL"))
+  conn.execute(text("ALTER TABLE attendance ADD COLUMN IF NOT EXISTS session_type VARCHAR DEFAULT '常態課程'"))
+  conn.execute(text("UPDATE attendance SET session_type = '常態課程' WHERE session_type IS NULL OR session_type = ''"))
+  conn.execute(text("ALTER TABLE attendance DROP CONSTRAINT IF EXISTS attendance_student_id_date_key"))
+  conn.execute(text("DROP INDEX IF EXISTS attendance_student_id_date_key"))
+  conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_student_date_type ON attendance (student_id, date, session_type)"))
   conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_plain VARCHAR DEFAULT ''"))
   conn.execute(text("UPDATE users SET password_plain = '' WHERE password_plain IS NULL"))
   conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS campuses JSON"))
@@ -251,7 +267,7 @@ def student(db,sid,lock=False,u=None):
 
 def public(db,s,viewer=None,parent_acc:User|None=None):
  eq={**eqdefault(),**(s.equipment or {})};n=sum(bool(eq[k].get('issued')) for k in eqdefault());eq['status']='已領取' if n==6 else '部分領取' if n else '未領取'
- a=db.scalars(select(Attendance).where(Attendance.student_id==s.id).order_by(Attendance.date.desc())).all();r=db.scalars(select(Renewal).where(Renewal.student_id==s.id).order_by(Renewal.requestTime.desc())).all()
+ a=db.scalars(select(Attendance).where(Attendance.student_id==s.id).order_by(Attendance.date.desc(),Attendance.sessionType.asc())).all();r=db.scalars(select(Renewal).where(Renewal.student_id==s.id).order_by(Renewal.requestTime.desc())).all()
  leg=int(s.legacyClasses or 0)
  rem=int(s.remainingClasses or 0)
  plan_rem=max(0,rem-leg)
@@ -264,7 +280,7 @@ def public(db,s,viewer=None,parent_acc:User|None=None):
   data['parentHasAccount']=bool(acc)
   if viewer.role=='superadmin':
    data['parentPassword']=(acc.password_plain if acc and acc.password_plain else '')
- return {**data,'equipment':eq,'attendanceHistory':[{k:getattr(x,k) for k in ['id','date','campus','status','note','deductedFrom']} for x in a],'renewalRequests':[{k:getattr(x,k) for k in ['id','planType','bankLast5','requestTime','status','confirmTime','prevExpiryDate','newExpiryDate']} for x in r]}
+ return {**data,'equipment':eq,'attendanceHistory':[{**{k:getattr(x,k) for k in ['id','date','campus','status','note','deductedFrom']},'sessionType':x.sessionType or '常態課程'} for x in a],'renewalRequests':[{k:getattr(x,k) for k in ['id','planType','bankLast5','requestTime','status','confirmTime','prevExpiryDate','newExpiryDate']} for x in r]}
 
 @asynccontextmanager
 async def lifespan(app):
@@ -386,11 +402,20 @@ def update_settings(p:SettingUpdate,db=Depends(dbdep),u=Depends(auth)):
  db.commit()
  return get_all_settings_dict(db)
 
-# ==================== 課程/友誼賽預約 ====================
+# ==================== 課程/加強班/友誼賽預約 ====================
+def session_to_att_type(cs_type:str|None)->str:
+ return '加強班' if clean_text(cs_type)=='加強班' else '常態課程'
+
 def serialize_course_session(db,cs:CourseSession,u):
  bookings=db.scalars(select(CourseBooking).where(CourseBooking.session_id==cs.id)).all()
  st_map={s.id:s for s in db.scalars(select(Student).where(Student.id.in_([b.student_id for b in bookings]))).all()} if bookings else {}
- att_map={a.student_id:a for a in db.scalars(select(Attendance).where(Attendance.date==cs.date)).all()}
+ target_att_type=session_to_att_type(cs.sessionType)
+ att_rows=db.scalars(select(Attendance).where(Attendance.date==cs.date)).all()
+ att_map={}
+ for a in att_rows:
+  a_type=normalize_attendance_type(a.sessionType)
+  if a_type==target_att_type:
+   att_map[a.student_id]=a
  booked_list=[]
  for b in bookings:
   st=st_map.get(b.student_id)
@@ -406,7 +431,8 @@ def serialize_course_session(db,cs:CourseSession,u):
    'remainingClasses':int(st.remainingClasses or 0),
    'remainingLeaves':int(st.remainingLeaves or 0),
    'bookedAt':b.bookedAt or '',
-   'attendanceStatus':att.status if att else ''
+   'attendanceStatus':att.status if att else '',
+   'attendanceSessionType':target_att_type
   })
  booked_list.sort(key=lambda x:(x['campus'],student_number_sort_key(x['number']),x['studentName']))
  my_booked_ids=[]
@@ -419,6 +445,7 @@ def serialize_course_session(db,cs:CourseSession,u):
   'date':cs.date,
   'campus':cs.campus or 'ALL',
   'sessionType':cs.sessionType or '常態課程',
+  'attendanceSessionType':target_att_type,
   'title':cs.title or '',
   'location':cs.location or '',
   'timeSlot':cs.timeSlot or '',
@@ -465,7 +492,7 @@ def validate_course_session_in(u,p:CourseSessionIn):
   raise HTTPException(400,'日期格式錯誤，請使用 YYYY-MM-DD')
  stype=clean_text(p.sessionType) or '常態課程'
  if stype not in SESSION_TYPES:
-  raise HTTPException(400,'場次類型須為「常態課程」或「友誼賽」')
+  raise HTTPException(400,'場次類型須為「常態課程」、「加強班」或「友誼賽」')
  target=clean_text(p.campus) or 'ALL'
  if target=='ALL':
   if u.role=='admin':
@@ -565,9 +592,10 @@ def admin_add_booking(csid:str,p:AdminAddBookingIn,db=Depends(dbdep),u=Depends(a
  if existing:
   raise HTTPException(409,f'「{st.name}」已在此場次預約名單中')
  db.add(CourseBooking(session_id=csid,student_id=st.id,bookedAt=f'{tw_now_str()} (管理員新增)'))
- log(db,u,'admin_add_booking',st.id,f'{cs.date} {cs.title}')
+ log(db,u,'admin_add_booking',st.id,f'{cs.date} [{cs.sessionType}] {cs.title}')
  if p.autoCheckinPresent:
-  if not db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)).first():
+  att_type=session_to_att_type(cs.sessionType)
+  if not db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date,Attendance.sessionType==att_type)).first():
    if int(st.remainingClasses or 0)<1:
     raise HTTPException(409,f'「{st.name}」剩餘堂數不足，無法同時登記到課')
    leg=int(st.legacyClasses or 0)
@@ -577,8 +605,8 @@ def admin_add_booking(csid:str,p:AdminAddBookingIn,db=Depends(dbdep),u=Depends(a
    else:
     deducted_from='plan'
    st.remainingClasses=int(st.remainingClasses)-1
-   db.add(Attendance(student_id=st.id,date=cs.date,campus=st.campus,status='present',note='',deductedFrom=deducted_from))
-   log(db,u,'attendance',st.id,f'present:{deducted_from}')
+   db.add(Attendance(student_id=st.id,date=cs.date,campus=st.campus,sessionType=att_type,status='present',note='',deductedFrom=deducted_from))
+   log(db,u,'attendance',st.id,f'{att_type}:present:{deducted_from}')
  db.commit()
  return {'ok':True}
 
@@ -592,10 +620,11 @@ def admin_remove_booking(csid:str,sid:str,db=Depends(dbdep),u=Depends(auth)):
  st=student(db,sid,u=u)
  existing=db.scalars(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id==st.id)).first()
  if not existing:raise HTTPException(404,'該學員不在此場次名單中')
- if db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)).first():
-  raise HTTPException(409,'該學員當日已點名，請先按「取消重設」點名狀態後再移除預約')
+ att_type=session_to_att_type(cs.sessionType)
+ if db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date,Attendance.sessionType==att_type)).first():
+  raise HTTPException(409,f'該學員當日「{att_type}」已點名，請先按「取消重設」點名狀態後再移除預約')
  db.delete(existing)
- log(db,u,'admin_remove_booking',st.id,f'{cs.date} {cs.title}')
+ log(db,u,'admin_remove_booking',st.id,f'{cs.date} [{cs.sessionType}] {cs.title}')
  db.commit()
  return {'ok':True}
 
@@ -625,7 +654,7 @@ def book_course_session(csid:str,p:ParentBookIn|None=None,db=Depends(dbdep),u=De
  if int(cs.maxStudents or 0)>0 and current_count>=int(cs.maxStudents):
   raise HTTPException(409,'此場次預約人數已額滿')
  db.add(CourseBooking(session_id=csid,student_id=st.id,bookedAt=tw_now_str()))
- log(db,u,'book_course_session',st.id,f'{cs.date} {cs.title}')
+ log(db,u,'book_course_session',st.id,f'{cs.date} [{cs.sessionType}] {cs.title}')
  db.commit()
  return {'ok':True}
 
@@ -644,10 +673,11 @@ def cancel_book_course_session(csid:str,studentId:str|None=None,db=Depends(dbdep
   existing=db.scalars(select(CourseBooking).where(CourseBooking.session_id==csid,CourseBooking.student_id.in_([x.id for x in my_sts]))).first()
   st=next((x for x in my_sts if existing and x.id==existing.student_id),None)
  if not existing or not st:raise HTTPException(404,'尚未預約此場次')
- if db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date)).first():
+ att_type=session_to_att_type(cs.sessionType)
+ if db.scalars(select(Attendance).where(Attendance.student_id==st.id,Attendance.date==cs.date,Attendance.sessionType==att_type)).first():
   raise HTTPException(409,f'「{st.name}」當日教練已完成點名，無法直接取消預約，請聯繫教練')
  db.delete(existing)
- log(db,u,'cancel_book_course_session',st.id,f'{cs.date} {cs.title}')
+ log(db,u,'cancel_book_course_session',st.id,f'{cs.date} [{cs.sessionType}] {cs.title}')
  db.commit()
  return {'ok':True}
 # =====================================================================
@@ -1007,13 +1037,20 @@ def delete_student(sid:str,db=Depends(dbdep),u=Depends(auth)):
  log(db,u,'delete_student',sid,st.name)
  db.delete(st);db.commit();return {'ok':True}
 
-class AttendanceIn(BaseModel):date:str;status:str;note:str=''
+class AttendanceIn(BaseModel):
+ date:str
+ status:str
+ note:str=''
+ sessionType:str='常態課程'
+
 @app.post('/api/students/{sid}/attendance')
 def attendance(sid:str,p:AttendanceIn,db=Depends(dbdep),u=Depends(auth)):
  roles(u,'admin','superadmin')
  if p.status not in ('present','leave','absent'):raise HTTPException(400,'狀態錯誤')
+ att_type=normalize_attendance_type(p.sessionType)
  s=student(db,sid,True,u=u)
- if db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==p.date)).first():raise HTTPException(409,'當日已點名')
+ if db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==p.date,Attendance.sessionType==att_type)).first():
+  raise HTTPException(409,f'當日「{att_type}」已點名')
  deducted_from='plan'
  if p.status=='leave':
   if int(s.remainingLeaves or 0)<1:raise HTTPException(409,'剩餘請假額度不足')
@@ -1028,13 +1065,16 @@ def attendance(sid:str,p:AttendanceIn,db=Depends(dbdep),u=Depends(auth)):
   else:
    deducted_from='plan'
   s.remainingClasses=int(s.remainingClasses)-1
- db.add(Attendance(student_id=sid,date=p.date,campus=s.campus,status=p.status,note=p.note,deductedFrom=deducted_from))
- log(db,u,'attendance',sid,f'{p.status}:{deducted_from}')
+ db.add(Attendance(student_id=sid,date=p.date,campus=s.campus,sessionType=att_type,status=p.status,note=p.note,deductedFrom=deducted_from))
+ log(db,u,'attendance',sid,f'{att_type}:{p.status}:{deducted_from}')
  db.commit();return {'ok':True}
 
 @app.delete('/api/students/{sid}/attendance/{day}')
-def cancel(sid:str,day:str,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'admin','superadmin');s=student(db,sid,True,u=u);a=db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==day)).first()
+def cancel(sid:str,day:str,sessionType:str='常態課程',db=Depends(dbdep),u=Depends(auth)):
+ roles(u,'admin','superadmin')
+ att_type=normalize_attendance_type(sessionType)
+ s=student(db,sid,True,u=u)
+ a=db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==day,Attendance.sessionType==att_type)).first()
  if not a:raise HTTPException(404,'找不到紀錄')
  if a.status=='leave':
   s.remainingLeaves=int(s.remainingLeaves or 0)+1
@@ -1042,14 +1082,20 @@ def cancel(sid:str,day:str,db=Depends(dbdep),u=Depends(auth)):
   s.remainingClasses=int(s.remainingClasses or 0)+1
   if (a.deductedFrom or 'plan')=='legacy':
    s.legacyClasses=int(s.legacyClasses or 0)+1
- db.delete(a);log(db,u,'cancel_attendance',sid,day);db.commit();return {'ok':True}
+ db.delete(a);log(db,u,'cancel_attendance',sid,f'{day}:{att_type}');db.commit();return {'ok':True}
 
-class NoteIn(BaseModel):note:str
+class NoteIn(BaseModel):
+ note:str
+ sessionType:str='常態課程'
+
 @app.patch('/api/students/{sid}/attendance/{day}')
 def note(sid:str,day:str,p:NoteIn,db=Depends(dbdep),u=Depends(auth)):
- roles(u,'admin','superadmin');student(db,sid,u=u);a=db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==day)).first()
+ roles(u,'admin','superadmin')
+ att_type=normalize_attendance_type(p.sessionType)
+ student(db,sid,u=u)
+ a=db.scalars(select(Attendance).where(Attendance.student_id==sid,Attendance.date==day,Attendance.sessionType==att_type)).first()
  if not a:raise HTTPException(404,'請先點名')
- a.note=p.note;log(db,u,'note',sid);db.commit();return {'ok':True}
+ a.note=p.note;log(db,u,'note',sid,f'{day}:{att_type}');db.commit();return {'ok':True}
 
 class EquipmentIn(BaseModel):equipment:dict
 @app.put('/api/students/{sid}/equipment')
@@ -1169,7 +1215,7 @@ def export(db=Depends(dbdep),u=Depends(auth)):
  from openpyxl import Workbook
  w=Workbook();w.remove(w.active)
  allowed_sids={s.id for s in db.scalars(select(Student).where(Student.campus.in_(allowed_campuses)))}
- for name,model,fields in [('學員名冊',Student,['id','name','number','campus','parentName','parentPhone','studentType','planType','purchaseDate','expiryDate','totalClasses','remainingClasses','legacyClasses','totalLeaves','remainingLeaves']),('點名紀錄',Attendance,['student_id','date','campus','status','deductedFrom','note']),('續約紀錄',Renewal,['student_id','planType','bankLast5','requestTime','status','confirmTime','prevExpiryDate','newExpiryDate'])]:
+ for name,model,fields in [('學員名冊',Student,['id','name','number','campus','parentName','parentPhone','studentType','planType','purchaseDate','expiryDate','totalClasses','remainingClasses','legacyClasses','totalLeaves','remainingLeaves']),('點名紀錄',Attendance,['student_id','date','campus','sessionType','status','deductedFrom','note']),('續約紀錄',Renewal,['student_id','planType','bankLast5','requestTime','status','confirmTime','prevExpiryDate','newExpiryDate'])]:
   sh=w.create_sheet(name);sh.append(fields)
   if name=='學員名冊':
    sh.column_dimensions['F'].number_format='@'
